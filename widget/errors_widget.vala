@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity;
 
 namespace Singularity.Apps.Logs {
@@ -11,7 +11,7 @@ namespace Singularity.Apps.Logs {
         private WidgetSize[] sizes = { WidgetSize (2, 2), WidgetSize (4, 2) };
         public WidgetSize[] supported_sizes { get { return sizes; } }
 
-        public Gtk.Widget create_instance (string instance_id, WidgetSize size, Variant? config) {
+        public Sit.Widget create_instance (string instance_id, WidgetSize size, Variant? config) {
             return new ErrorsWidget (size);
         }
     }

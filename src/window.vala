@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Logs {
@@ -121,7 +121,7 @@ namespace Singularity.Apps.Logs {
             selection = new SingleSelection (store);
             selection.autoselect = false;
             selection.can_unselect = true;
-            selection.selected = Gtk.INVALID_LIST_POSITION;
+            selection.selected = Sit.INVALID_LIST_POSITION;
             selection.notify["selected"].connect (() => {
                 var e = selection.selected_item as Entry;
                 act_copy.set_enabled (e != null);
@@ -211,7 +211,7 @@ namespace Singularity.Apps.Logs {
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, state) => {
                 if (keyval == Gdk.Key.Escape && panel_revealer.reveal_child) {
-                    selection.selected = Gtk.INVALID_LIST_POSITION;
+                    selection.selected = Sit.INVALID_LIST_POSITION;
                     return true;
                 }
                 if ((state & Gdk.ModifierType.CONTROL_MASK) != 0 && (keyval == Gdk.Key.f || keyval == Gdk.Key.F)) {
@@ -533,7 +533,7 @@ namespace Singularity.Apps.Logs {
                 else if (e.priority == 4) warnings++;
                 if (matches (e, q)) shown += e;
             }
-            selection.selected = Gtk.INVALID_LIST_POSITION;
+            selection.selected = Sit.INVALID_LIST_POSITION;
             store.remove_all ();
             store.splice (0, 0, shown);
             string counts = ngettext ("%d message", "%d messages", shown.length).printf (shown.length);
@@ -638,7 +638,7 @@ namespace Singularity.Apps.Logs {
             if (matches (e, query.strip ().casefold ())) {
                 store.append (e);
                 if (stack.visible_child_name != "list") stack.visible_child_name = "list";
-                if (selection.selected == Gtk.INVALID_LIST_POSITION) scroll_to_end ();
+                if (selection.selected == Sit.INVALID_LIST_POSITION) scroll_to_end ();
             }
         }
 
@@ -683,7 +683,7 @@ namespace Singularity.Apps.Logs {
             close.add_css_class ("flat");
             close.add_css_class ("circular");
             close.tooltip_text = _("Close");
-            close.clicked.connect (() => selection.selected = Gtk.INVALID_LIST_POSITION);
+            close.clicked.connect (() => selection.selected = Sit.INVALID_LIST_POSITION);
             top.append (close);
             panel.append (top);
             detail_source = new Label ("");

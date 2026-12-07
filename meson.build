@@ -7,7 +7,7 @@ i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-logs"', language: 'c')
 subdir('po')
 
-gtk_dep   = dependency('gtk4')
+gtk_dep   = dependency('sit-1')
 gee_dep   = dependency('gee-0.8')
 json_dep  = dependency('json-glib-1.0')
 posix_dep = meson.get_compiler('vala').find_library('posix')
