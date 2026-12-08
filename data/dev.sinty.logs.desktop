@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Logs
-Comment=Read the messages the system and apps write
+Comment=System and app logs
 Exec=singularity-logs
 Icon=dev.sinty.logs
 Terminal=false
