@@ -84,7 +84,7 @@ namespace Singularity.Apps.Logs {
                 try {
                     fill (Journal.recent_errors.end (res));
                 } catch (Error e) {
-                    show_status ("dialog-warning-symbolic", _("Could not read the journal"));
+                    show_status ("dialog-warning-symbolic", _("Can't read the journal"));
                 }
             });
         }

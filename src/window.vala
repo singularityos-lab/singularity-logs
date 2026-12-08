@@ -401,14 +401,14 @@ namespace Singularity.Apps.Logs {
             if (problem == "no-crashes") {
                 empty.icon_name = "emblem-ok-symbolic";
                 empty.title = _("No System Crashes");
-                empty.description = _("When the system stops unexpectedly, what the kernel saved appears here after the restart.");
+                empty.description = _("No crash logs.");
                 empty.child = null;
                 stack.visible_child_name = "empty";
                 return;
             }
             if (problem != null) {
                 empty.icon_name = "dialog-warning";
-                empty.title = _("Could Not Read This Log");
+                empty.title = _("Can't Read This Log");
                 empty.description = problem;
                 empty.child = pill (_("Try Again"), () => load.begin ());
                 stack.visible_child_name = "empty";
@@ -459,7 +459,7 @@ namespace Singularity.Apps.Logs {
         private void show_locked_crashes () {
             empty.icon_name = "changes-prevent-symbolic";
             empty.title = _("Confirm It Is You");
-            empty.description = _("Crash dumps and the startup log can hold private data. Enter your password to see them.");
+            empty.description = _("Crash dumps and the startup log may contain private data.");
             var unlock = new Button.with_label (_("Unlock"));
             unlock.add_css_class ("suggested-action");
             unlock.add_css_class ("pill");

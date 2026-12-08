@@ -689,7 +689,7 @@ namespace Singularity.Apps.Logs {
                 head.time = when;
                 head.priority = 2;
                 head.source = "pstore";
-                head.message = _("The system stopped unexpectedly. What the kernel saved before the restart follows.");
+                head.message = _("The system stopped unexpectedly. Kernel log saved before the restart:");
                 head.fields["CRASH"] = crash;
                 list.add (head);
                 foreach (string file in files) {
