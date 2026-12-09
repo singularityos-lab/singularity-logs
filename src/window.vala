@@ -210,11 +210,11 @@ namespace Singularity.Apps.Logs {
 
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, state) => {
-                if (keyval == Gdk.Key.Escape && panel_revealer.reveal_child) {
+                if (keyval == Sit.Key.Escape && panel_revealer.reveal_child) {
                     selection.selected = Sit.INVALID_LIST_POSITION;
                     return true;
                 }
-                if ((state & Gdk.ModifierType.CONTROL_MASK) != 0 && (keyval == Gdk.Key.f || keyval == Gdk.Key.F)) {
+                if ((state & Sit.ModifierType.CONTROL_MASK) != 0 && (keyval == Sit.Key.f || keyval == Sit.Key.F)) {
                     search.grab_focus_entry ();
                     return true;
                 }
@@ -248,7 +248,7 @@ namespace Singularity.Apps.Logs {
             if (files.size > 0) {
                 sidebar.box.append (new SidebarSectionLabel (_("Log Files")));
                 foreach (string f in files) {
-                    string name = f.has_prefix ("/var/log/") ? f.substring (9) : Path.get_basename (f);
+                    string name = f.has_prefix ("/var/log/") ? f.substring (9) : GLib.Path.get_basename (f);
                     add_row ("file:" + f, "text-x-generic-symbolic", name);
                 }
             }
@@ -566,7 +566,7 @@ namespace Singularity.Apps.Logs {
             var menu = new ContextMenu (stack);
             Graphene.Rect bounds;
             if (bubble.compute_bounds (stack, out bounds)) {
-                var rect = Gdk.Rectangle ();
+                var rect = Sit.Rectangle ();
                 rect.x = (int) bounds.origin.x;
                 rect.y = (int) bounds.origin.y;
                 rect.width = (int) bounds.size.width;

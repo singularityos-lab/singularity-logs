@@ -179,7 +179,7 @@ namespace Singularity.Apps.Logs {
     public static Object singularity_logs_widget_new () {
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            Intl.bindtextdomain ("singularity-logs", Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale"));
+            Intl.bindtextdomain ("singularity-logs", GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale"));
             Intl.bind_textdomain_codeset ("singularity-logs", "UTF-8");
         } catch (Error e) {
         }
