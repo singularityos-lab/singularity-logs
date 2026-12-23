@@ -61,7 +61,7 @@ test "lines of the kernel log" {
 
 test "fields of a journal entry" {
     var fields = texts.NewList()
-    for field in ["MESSAGE=hello=world", "PRIORITY=2", "_SYSTEMD_UNIT=x.service", "bogus", "=x"] { fields.Append(field) }
+    for field in ["MESSAGE=hello=world", "PRIORITY=2", "_SYSTEMD_UNIT=x.service", "bogus", "=x"] { fields.Append(text.Copy(field)) }
     const entry = ParseFields(fields, 123)
     expect(entry.Message == "hello=world" && entry.Priority == 2 && entry.Source == "x.service" && entry.Time == 123)
     match entry.Field("bogus") {
@@ -69,7 +69,7 @@ test "fields of a journal entry" {
         None: {}
     }
     var kernel = texts.NewList()
-    for field in ["MESSAGE=m", "_TRANSPORT=kernel", "SYSLOG_IDENTIFIER=kernel"] { kernel.Append(field) }
+    for field in ["MESSAGE=m", "_TRANSPORT=kernel", "SYSLOG_IDENTIFIER=kernel"] { kernel.Append(text.Copy(field)) }
     const kernelEntry = ParseFields(kernel, 0)
     expect(kernelEntry.Source == "kernel" && kernelEntry.Time == 0)
 }
