@@ -773,11 +773,8 @@ fn savedNumber(data sinty.Variant, name String, fallback i32) i32 {
 fn chosenIcon(chosen bool) String { if chosen { "object-select-symbolic" } else { "" } }
 
 fn appendNumbers(store sit.ListStore, count i32) void {
-    var index = 0
-    while index < count {
-        store.Append(.Number(i64.From(index)))
-        index += 1
-    }
+    const added = u32.From(count) else { return }
+    store.SpliceWith(0, 0, added, fn(index u32) sit.ModelItem { .Number(i64.From(index)) })
 }
 
 /// Finds the message a list item stands for.
