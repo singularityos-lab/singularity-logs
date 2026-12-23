@@ -8,7 +8,7 @@ Logs for the [Singularity Desktop Environment](https://github.com/singularityos-
 
 ## Requirements
 
-- Foundation SDK 1.7.0
+- Foundation SDK
 - Meson and Ninja
 - SIT and libsingularity
 
