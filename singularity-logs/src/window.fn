@@ -481,7 +481,10 @@ struct LogsWindow {
 
     fn showNothingLogged(self) void {
         match self.stack.GetChildByName("none") {
-            Some(old): { self.stack.Remove(old) }
+            Some(old): {
+                self.stack.Remove(old)
+                sit.ReleaseWidget(old)
+            }
             None: {}
         }
         const filtered = self.level() < 7

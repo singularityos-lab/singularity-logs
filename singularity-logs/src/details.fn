@@ -29,6 +29,7 @@ struct detailPanel {
         while true {
             const child = self.fields.GetFirstChild() else { break }
             self.fields.Remove(child)
+            sit.ReleaseWidget(child)
         }
         var row = 0
         for name in [
