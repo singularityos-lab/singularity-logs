@@ -6,8 +6,6 @@ import sinty.collections as col
 import sinty.i18n
 import sit
 import sit.gio as gio
-import std.path
-import std.process
 import std.text
 import texts
 
@@ -22,12 +20,6 @@ fn sizes() col.Vec<sinty.WidgetSize> {
 
 /// Offers the recent errors to the overview.
 fn NewErrorsProvider() sinty.OverviewWidgetProvider {
-    match process.Executable() {
-        Ok(executable): {
-            i18n.BindDomain("singularity-logs", path.Join(path.Parent(path.Parent(executable)), "share/locale"))
-        }
-        Err(_): {}
-    }
     sinty.NewOverviewWidgetProvider(
         "logs.recent-errors",
         "dev.sinty.logs",

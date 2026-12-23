@@ -3,6 +3,8 @@ name logswidget
 version 0.1.0
 language 1
 fcs strict
+native_library c
+native_name singularity_logs_widget
 target linux
 source src
 dependency logs 0.1.0 path ../logs
