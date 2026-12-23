@@ -1,0 +1,173 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.path
+import std.text
+import texts
+
+/// Lists the readable log files, sorted by name.
+fn LogFiles() texts.List {
+    var found = col.NewVec<String>()
+    collectFiles("/var/log", &found, 0)
+    for file in ["/run/boot-splash.log", "/run/singularity/session-common.log", "/run/singularity/labwc.log"] {
+        if isReadable(file) { found.Push(text.Copy(file)) }
+    }
+    found.Sort(fn(first String, second String) i32 {
+        gio.Utf8Collate(gio.PathBasename(first), gio.PathBasename(second))
+    })
+    var files = texts.NewList()
+    found.Each(fn(_ i32, file String) void capture(&files) { files.Append(text.Copy(file)) })
+    files
+}
+
+fn isReadable(file String) bool { gio.Access(file, 4) == 0 }
+
+fn collectFiles(folder String, &found col.Vec<String>, depth i32) void {
+    if depth > 2 return
+    const names = sinty.FolderNames(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const file = path.Join(folder, name)
+        if sinty.IsFolder(file) {
+            if name != "journal" && file != CrashFolder() && file != SealedFolder() { collectFiles(file, &found, depth + 1) }
+            continue
+        }
+        if !isLogName(name) || !isReadable(file) continue
+        found.Push($file)
+    }
+}
+
+fn isLogName(name String) bool {
+    for ending in [".gz", ".xz", ".zst", ".bz2"] { if text.EndsWith(name, ending) return false }
+    name != "wtmp" && name != "btmp" && name != "lastlog" && name != "faillog"
+}
+
+/// Guesses a priority from the words of a line.
+fn GuessPriority(line String) i32 {
+    const lower = gio.Utf8Strdown(line)
+    for word in ["panic", "fatal", "critical", "segfault"] { if text.Contains(lower, word) return 2 }
+    for word in ["error", "failed", "failure", " err ", "denied"] { if text.Contains(lower, word) return 3 }
+    if text.Contains(lower, "warn") return 4
+    6
+}
+
+/// Reads the date at the start of a log line, in the ISO 8601 and the traditional syslog forms.
+struct LineReader {
+    iso Option<gio.Regex>
+    bsd Option<gio.Regex>
+
+    /// Builds the entry of a line of a file.
+    fn Read(self, line String, source String) Entry {
+        var entry = newEntry()
+        entry.Source = text.Copy(source)
+        entry.Message = text.Copy(line)
+        if !self.readIso(line, &entry) { self.readTraditional(line, &entry) }
+        entry.Priority = GuessPriority(entry.Message)
+        entry
+    }
+
+    fn readIso(self, line String, &entry Entry) bool {
+        const found = matchOf(self.iso, line) else { return false }
+        if !found.Matches() return false
+        const stamp = texts.Replace(groupOf(found, 1), " ", "T") + groupOf(found, 2)
+        const when = gio.NewDateTimeFromIso8601(stamp, .Some(gio.NewTimeZoneLocal())) else { return true }
+        entry.Time = when.ToUnix() * 1000000
+        entry.Message = groupOf(found, 3)
+        true
+    }
+
+    fn readTraditional(self, line String, &entry Entry) void {
+        const found = matchOf(self.bsd, line) else { return }
+        if !found.Matches() return
+        const month = monthNumber(groupOf(found, 1))
+        if month == 0 return
+        const now = gio.NewDateTimeNowLocal() else { return }
+        const seconds = f64.From(intOf(groupOf(found, 5)))
+        const read = gio.NewDateTimeLocal(
+            now.GetYear(),
+            month,
+            intOf(groupOf(found, 2)),
+            intOf(groupOf(found, 3)),
+            intOf(groupOf(found, 4)),
+            seconds
+        ) else { return }
+        const tomorrow = now.AddDays(1) else { return }
+        entry.Message = groupOf(found, 6)
+        entry.Time = read.ToUnix() * 1000000
+        if read.Compare(tomorrow) <= 0 return
+        const earlier = read.AddYears(-1) else { return }
+        entry.Time = earlier.ToUnix() * 1000000
+    }
+}
+
+fn matchOf(pattern Option<gio.Regex>, line String) Option<gio.RegexMatch> {
+    match pattern {
+        Some(regex): .Some(regex.Match(line))
+        None: .None
+    }
+}
+
+fn groupOf(found gio.RegexMatch, group i32) String {
+    const value = found.Fetch(group) else { "" }
+    value
+}
+
+fn monthNumber(name String) i32 {
+    var month = 1
+    for known in ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] {
+        if known == name return month
+        month += 1
+    }
+    0
+}
+
+fn compiled(pattern String) Option<gio.Regex> {
+    match gio.CompileRegex(pattern) {
+        Ok(regex): .Some(regex)
+        Err(_): .None
+    }
+}
+
+fn NewLineReader() LineReader {
+    LineReader {
+        iso = compiled(
+            "^(\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2})(?:[.,]\\d+)?(Z|[+-]\\d{2}:?\\d{2})?\\s+(.*)$"
+        )
+        bsd = compiled("^([A-Z][a-z]{2})\\s+(\\d{1,2})\\s+(\\d{2}):(\\d{2}):(\\d{2})\\s+(.*)$")
+    }
+}
+
+fn readContents(file String) Result<String, Failure> {
+    match gio.FileGetContents(file) {
+        Ok(data): .Ok(texts.MadeValid(data))
+        Err(problem): .Err(NewFailure(.Failed, problem.Message))
+    }
+}
+
+/// Reads the last lines of a log file on a worker.
+fn ReadLogFile(file String, $done fn(Result<col.Vec<Entry>, Failure>) void) void {
+    const wanted = text.Copy(file)
+    discard sinty.RunWithResult<Result<col.Vec<Entry>, Failure>>(
+        fn() Result<col.Vec<Entry>, Failure> capture($wanted) { readLines(wanted) },
+        $done
+    )
+}
+
+fn readLines(file String) Result<col.Vec<Entry>, Failure> {
+    const contents = readContents(file) else problem { return .Err(problem) }
+    const lines = texts.Split(contents, 10)
+    const reader = NewLineReader()
+    const name = gio.PathBasename(file)
+    var entries = col.NewVec<Entry>()
+    var index = if lines.Len() > EntryLimit() { lines.Len() - EntryLimit() } else { 0 }
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if gio.StrStrip(line) != "" { entries.Push(reader.Read(line, name)) }
+    }
+    .Ok(entries)
+}

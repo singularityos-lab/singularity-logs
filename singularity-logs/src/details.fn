@@ -1,0 +1,142 @@
+package main
+
+import logs
+import sinty
+import sit
+
+/// The panel with the details of the selected message.
+struct detailPanel {
+    Revealer sit.Revealer
+    level sit.Label
+    time sit.Label
+    source sit.Label
+    message sit.Label
+    fields sit.Grid
+
+    /// Shows a message.
+    fn Show(self, entry logs.Entry) void {
+        self.level.SetLabel(entry.LevelLabel())
+        setLevelClass(self.level, entry)
+        self.source.SetLabel(if entry.Source != "" { entry.Source + "" } else { tr("Unknown Source") })
+        self.time.SetLabel(entry.FormatTime("%A %-d %B %Y, %H:%M:%S"))
+        self.message.SetLabel(entry.Message)
+        self.showFields(entry)
+        self.Revealer.SetVisible(true)
+        self.Revealer.SetRevealChild(true)
+    }
+
+    fn showFields(self, entry logs.Entry) void {
+        while true {
+            const child = self.fields.GetFirstChild() else { break }
+            self.fields.Remove(child)
+        }
+        var row = 0
+        for name in [
+            "_SYSTEMD_UNIT", "_SYSTEMD_USER_UNIT", "_COMM", "_EXE", "_PID", "_UID", "_CMDLINE", "CODE_FILE",
+            "CODE_LINE", "CODE_FUNC", "ERRNO", "_HOSTNAME", "_TRANSPORT"
+        ] {
+            const content = entry.Field(name) else { continue }
+            const label = sit.NewLabel(friendlyField(name))
+            label.SetXalign(1.0)
+            label.SetYalign(0.0)
+            label.AddCssClass("dim-label")
+            const value = sit.NewLabel(content)
+            value.SetXalign(0.0)
+            value.SetWrap(true)
+            value.SetWrapMode(.WordChar)
+            value.SetSelectable(true)
+            value.SetHexpand(true)
+            self.fields.Attach(label, 0, row, 1, 1)
+            self.fields.Attach(value, 1, row, 1, 1)
+            row += 1
+        }
+    }
+}
+
+fn friendlyField(name String) String {
+    if name == "_PID" return tr("Process")
+    if name == "_UID" return tr("User ID")
+    if name == "_COMM" return tr("Command")
+    if name == "_EXE" return tr("Program")
+    if name == "_CMDLINE" return tr("Command Line")
+    if name == "_SYSTEMD_UNIT" return tr("Service")
+    if name == "_SYSTEMD_USER_UNIT" return tr("User Service")
+    if name == "_HOSTNAME" return tr("Computer")
+    if name == "_TRANSPORT" return tr("Transport")
+    if name == "CODE_FILE" return tr("Source File")
+    if name == "CODE_LINE" return tr("Line")
+    if name == "CODE_FUNC" return tr("Function")
+    if name == "ERRNO" return tr("Error Number")
+    name + ""
+}
+
+fn roundButton(icon String, tooltip String, $handler fn() void) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.SetTooltipText(tooltip)
+    discard button.OnClicked($handler)
+    button
+}
+
+/// Builds the panel, hidden until a message is shown.
+fn newDetailPanel($copy fn() void, $close fn() void) detailPanel {
+    const outer = sit.NewBox(.Vertical, 0)
+    outer.SetSizeRequest(380, -1)
+    outer.SetMarginEnd(16)
+    outer.SetMarginBottom(16)
+    sinty.ApplyViewEdge(outer)
+    const panel = sit.NewBox(.Vertical, 12)
+    panel.AddCssClass("logs-panel")
+    panel.SetVexpand(true)
+    const top = sit.NewBox(.Horizontal, 8)
+    const level = sit.NewLabel("")
+    level.AddCssClass("logs-chip")
+    level.SetHalign(.Start)
+    level.SetValign(.Center)
+    top.Append(level)
+    const spacer = sit.NewBox(.Horizontal, 0)
+    spacer.SetHexpand(true)
+    top.Append(spacer)
+    top.Append(roundButton("edit-copy-symbolic", tr("Copy Message"), $copy))
+    top.Append(roundButton("window-close-symbolic", tr("Close"), $close))
+    panel.Append(top)
+    const source = sit.NewLabel("")
+    source.SetXalign(0.0)
+    source.AddCssClass("title-4")
+    source.SetWrap(true)
+    panel.Append(source)
+    const time = sit.NewLabel("")
+    time.SetXalign(0.0)
+    time.AddCssClass("dim-label")
+    panel.Append(time)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    const inner = sit.NewBox(.Vertical, 14)
+    const message = sit.NewLabel("")
+    message.SetXalign(0.0)
+    message.SetYalign(0.0)
+    message.SetWrap(true)
+    message.SetWrapMode(.WordChar)
+    message.SetSelectable(true)
+    message.AddCssClass("logs-detail-message")
+    inner.Append(message)
+    const fields = sit.NewGrid()
+    fields.SetColumnSpacing(12)
+    fields.SetRowSpacing(4)
+    inner.Append(fields)
+    scroll.SetChild(inner)
+    panel.Append(scroll)
+    outer.Append(panel)
+
+    const revealer = sit.NewRevealer()
+    revealer.SetTransitionType(.SlideLeft)
+    revealer.SetChild(outer)
+    revealer.SetHexpand(false)
+    revealer.SetVisible(false)
+    discard revealer.OnChildRevealed(fn() void capture(revealer) {
+        if !revealer.GetRevealChild() && !revealer.GetChildRevealed() { revealer.SetVisible(false) }
+    })
+    detailPanel { Revealer = revealer level = level time = time source = source message = message fields = fields }
+}

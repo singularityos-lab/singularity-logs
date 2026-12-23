@@ -1,0 +1,261 @@
+package logswidget
+
+import logs
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.path
+import std.process
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-logs", message) }
+
+fn sizes() col.Vec<sinty.WidgetSize> {
+    var list = col.NewVec<sinty.WidgetSize>()
+    list.Push(sinty.NewWidgetSize(2, 2))
+    list.Push(sinty.NewWidgetSize(4, 2))
+    list
+}
+
+/// Offers the recent errors to the overview.
+fn NewErrorsProvider() sinty.OverviewWidgetProvider {
+    match process.Executable() {
+        Ok(executable): {
+            i18n.BindDomain("singularity-logs", path.Join(path.Parent(path.Parent(executable)), "share/locale"))
+        }
+        Err(_): {}
+    }
+    sinty.NewOverviewWidgetProvider(
+        "logs.recent-errors",
+        "dev.sinty.logs",
+        tr("Recent Errors"),
+        "dialog-error-symbolic",
+        sizes(),
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            discard config
+            newErrorsWidget(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        }
+    )
+}
+
+struct errorsWidget {
+    root sit.Box
+    list sit.Box
+    count sit.Label
+    limit i32
+}
+
+struct errorsState {
+    timer u32
+    read i32
+}
+
+@threadlocal
+var shown col.Map<errorsState> = col.NewMap<errorsState>()
+
+fn change(card errorsWidget, apply fn(&errorsState) void) void {
+    const key = sinty.WidgetKey(card.root)
+    shown.Edit(fn(&all col.Map<errorsState>) void capture(key, apply) { discard all.Edit(key, apply) })
+}
+
+fn newErrorsWidget(size sinty.WidgetSize) sit.WidgetRef {
+    const root = sit.NewBox(.Vertical, 6)
+    root.AddCssClass("overview-widget-card")
+    root.SetMarginStart(14)
+    root.SetMarginEnd(14)
+    root.SetMarginTop(12)
+    root.SetMarginBottom(12)
+
+    const header = sit.NewButton()
+    header.SetHasFrame(false)
+    header.AddCssClass("flat")
+    header.SetTooltipText(tr("Show Problems in Logs"))
+    const box = sit.NewBox(.Horizontal, 8)
+    const icon = sit.NewImageFromIconName("dev.sinty.logs")
+    icon.SetPixelSize(24)
+    box.Append(icon)
+    const title = sit.NewLabel(tr("Recent Errors"))
+    title.AddCssClass("heading")
+    title.SetXalign(0.0)
+    title.SetHexpand(true)
+    box.Append(title)
+    const count = sit.NewLabel("")
+    count.AddCssClass("dim-label")
+    count.AddCssClass("caption")
+    box.Append(count)
+    header.SetChild(box)
+    discard header.OnClicked(fn() void capture(root) { launch(root, "--problems") })
+    root.Append(header)
+
+    const list = sit.NewBox(.Vertical, 4)
+    list.SetVexpand(true)
+    root.Append(list)
+
+    const card = errorsWidget { root = root list = list count = count limit = if size.H >= 2 { 5 } else { 2 } }
+    const key = sinty.WidgetKey(root)
+    shown.Edit(fn(&all col.Map<errorsState>) void capture(key) { all.Set(key, errorsState { timer = 0 read = 0 }) })
+    discard root.OnMap(fn() void capture(card) {
+        refresh(card)
+        change(card, fn(&state errorsState) void capture(card) {
+            if state.timer != 0 return
+            state.timer = sit.AddTimeout(sit.PriorityDefault(), 60000, fn() bool capture(card) {
+                refresh(card)
+                true
+            })
+        })
+    })
+    discard root.OnUnmap(fn() void capture(card) { stop(card) })
+    discard root.OnDestroy(fn() void capture(card, $key) {
+        stop(card)
+        shown.Edit(fn(&all col.Map<errorsState>) void capture(key) { discard all.Remove(key) })
+    })
+    root.AsWidget()
+}
+
+/// Ends the timer and drops the answer of a read still going on.
+fn stop(card errorsWidget) void {
+    change(card, fn(&state errorsState) void {
+        if state.timer != 0 { discard sit.RemoveSource(state.timer) }
+        state.timer = 0
+        state.read += 1
+    })
+}
+
+fn refresh(card errorsWidget) void {
+    if !logs.JournalAvailable() {
+        showStatus(card, "dialog-information-symbolic", tr("The system journal is not available"))
+        return
+    }
+    var ticket = 0
+    change(card, fn(&state errorsState) void capture(&ticket) {
+        state.read += 1
+        ticket = state.read + 0
+    })
+    logs.RecentErrors(card.limit, fn(entries col.Vec<logs.Entry>) void capture(card, ticket) {
+        var latest = false
+        change(card, fn(&state errorsState) void capture(ticket, &latest) { latest = state.read == ticket })
+        if latest { fill(card, entries) }
+    })
+}
+
+fn clear(card errorsWidget) void {
+    while true {
+        const child = card.list.GetFirstChild() else { break }
+        card.list.Remove(child)
+    }
+}
+
+fn showStatus(card errorsWidget, icon String, message String) void {
+    clear(card)
+    card.count.SetLabel("")
+    const box = sit.NewBox(.Vertical, 6)
+    box.SetValign(.Center)
+    box.SetVexpand(true)
+    const image = sit.NewImageFromIconName(icon)
+    image.SetPixelSize(32)
+    image.AddCssClass("dim-label")
+    box.Append(image)
+    const label = sit.NewLabel(message)
+    label.AddCssClass("dim-label")
+    label.SetWrap(true)
+    label.SetJustify(.Center)
+    box.Append(label)
+    card.list.Append(box)
+}
+
+fn fill(card errorsWidget, entries col.Vec<logs.Entry>) void {
+    const count = entries.Len()
+    if count == 0 {
+        showStatus(card, "object-select-symbolic", tr("No errors since the computer started"))
+        return
+    }
+    clear(card)
+    const number = [gio.PrintfD(i64.From(count))]
+    card.count.SetLabel(if count >= card.limit {
+        gio.StrdupPrintf(tr("Latest %d"), [gio.PrintfD(i64.From(card.limit))])
+    } else {
+        gio.StrdupPrintf(i18n.TrNIn("singularity-logs", "%d error", "%d errors", count), number)
+    })
+    entries.Each(fn(_ i32, entry logs.Entry) void capture(card) { card.list.Append(newRow(card, entry)) })
+}
+
+fn newRow(card errorsWidget, entry logs.Entry) sit.Button {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.AddCssClass("flat")
+    button.AddCssClass("overview-widget-tile")
+    const box = sit.NewBox(.Vertical, 2)
+    box.SetMarginStart(4)
+    box.SetMarginEnd(4)
+    box.SetMarginTop(2)
+    box.SetMarginBottom(2)
+    const top = sit.NewBox(.Horizontal, 6)
+    const source = sit.NewLabel(if entry.Source != "" { entry.Source + "" } else { tr("Unknown Source") })
+    source.AddCssClass("caption-heading")
+    source.SetXalign(0.0)
+    source.SetHexpand(true)
+    source.SetEllipsize(.End)
+    top.Append(source)
+    const time = sit.NewLabel(entry.FormatTime("%H:%M"))
+    time.AddCssClass("caption")
+    time.AddCssClass("dim-label")
+    top.Append(time)
+    box.Append(top)
+    const message = sit.NewLabel(firstCharacters(gio.StrStrip(texts.Replace(entry.Message, "\n", " ")), 160))
+    message.AddCssClass("caption")
+    message.SetXalign(0.0)
+    message.SetEllipsize(.End)
+    message.SetSingleLineMode(true)
+    box.Append(message)
+    button.SetChild(box)
+    const target = targetOf(entry)
+    const arguments = if target != "" { "--service=" + gio.ShellQuote(target) } else { "--problems" }
+    const root = card.root
+    discard button.OnClicked(fn() void capture(root, $arguments) { launch(root, arguments) })
+    button
+}
+
+fn firstCharacters(value String, limit i64) String {
+    const size = i64.From(text.ByteLen(value)) else { return text.Copy(value) }
+    if size <= limit return text.Copy(value)
+    const end = u64.From(gio.Utf8OffsetToPointer(value, limit)) else { return text.Copy(value) }
+    if end >= text.ByteLen(value) return text.Copy(value)
+    texts.Slice(value, 0, end)
+}
+
+/// Names the source that shows the messages around an entry, or nothing.
+fn targetOf(entry logs.Entry) String {
+    const unit = entry.Field("_SYSTEMD_UNIT") else { "" }
+    if text.EndsWith(unit, ".service") && !text.Contains(unit, "@") return "unit:" + unit
+    const program = entry.Field("SYSLOG_IDENTIFIER") else { "" }
+    if program != "" return "ident:" + program
+    ""
+}
+
+fn programFile() String {
+    const found = gio.NewDesktopAppInfo("dev.sinty.logs.desktop") else { return "singularity-logs" }
+    const executable = found.GetExecutable() else { return "singularity-logs" }
+    executable
+}
+
+fn launch(root sit.Box, arguments String) void {
+    const created = gio.AppInfoCreateFromCommandline(gio.ShellQuote(programFile()) + " " + arguments, .None, 0)
+    match created {
+        Ok(app): {
+            match app.LaunchUris(col.NewVec<String>(), root.GetDisplay().GetAppLaunchContext()) {
+                Ok(_): {}
+                Err(problem): { gio.Warning("singularity-logs", "Recent errors widget: " + problem.Message) }
+            }
+        }
+        Err(problem): { gio.Warning("singularity-logs", "Recent errors widget: " + problem.Message) }
+    }
+}

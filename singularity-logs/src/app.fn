@@ -1,0 +1,222 @@
+package main
+
+import logs
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// The application: one window that shows the logs of this computer.
+struct logsApp implements sinty.AppState<logsApp> {
+    host sinty.AppHost
+    pending String
+
+    fn Startup(&self, host sinty.AppHost) void {
+        host.AddIcons("singularity-logs/icons")
+        sinty.LoadCss(logsStyle())
+        setupMenu(host)
+        installIntents(host)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        discard directory
+        self.pending = requestedSource(arguments)
+        .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<logsApp> {
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<logsApp>("logs-1")
+        sinty.SingleTaskPlan<logsApp>("logs-1", "window", .Shell, fn(
+            &state logsApp,
+            context sinty.StartupContext
+        ) Result<void, sinty.StartupError> {
+            showWindow(&state)
+            match currentWindow() {
+                Some(window): { context.SetWindow(.Some(window.Shell.Window)) }
+                None: {}
+            }
+            .Ok
+        })
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        discard request
+        showWindow(&self)
+    }
+
+    fn HasSearch(self) bool { true }
+
+    fn Search(&self, call sinty.SearchCall) void { answerSearch(self.host, call) }
+
+    fn SaveModel(&self) sinty.Variant {
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String { if isLogsWindow(window) { "logs" } else { "" } }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        const shown = currentWindow() else { return self.SaveModel() }
+        shown.SaveMigration()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "logs" return .None
+        match currentWindow() {
+            Some(shown): { shown.Shell.Destroy() }
+            None: {}
+        }
+        const window = ensureWindow(self.host)
+        window.RestoreMigration(data)
+        .Some(window.Shell.Window)
+    }
+
+    fn WaitForWindow(&self, window sit.Window, code u64) bool {
+        if !isLogsWindow(window) return false
+        const shown = currentWindow() else { return false }
+        const emitter = self.host.Emitter()
+        shown.AfterLoad(fn() void capture(emitter, code) { emitter.Emit(code) })
+    }
+}
+
+fn newLogsApp(host sinty.AppHost) logsApp { logsApp { host = host pending = "" } }
+
+/// Reads the source the command line asks for: --problems, or --service with a name.
+fn requestedSource(arguments texts.List) String {
+    var source = ""
+    var index = 1
+    while index < arguments.Len() {
+        const argument = arguments.At(index)
+        index += 1
+        if argument == "--problems" && source == "" { source = "errors" }
+        var wanted = ""
+        if text.StartsWith(argument, "--service=") {
+            wanted = texts.Slice(argument, 10, text.ByteLen(argument))
+        }
+        if argument == "--service" && index < arguments.Len() {
+            wanted = arguments.At(index)
+            index += 1
+        }
+        if gio.StrStrip(wanted) != "" { source = serviceSource(gio.StrStrip(wanted)) }
+    }
+    source
+}
+
+fn serviceSource(name String) String {
+    if text.StartsWith(name, "unit:") || text.StartsWith(name, "ident:") return text.Copy(name)
+    if text.Contains(name, ".") return "unit:" + name
+    "unit:" + name + ".service"
+}
+
+@threadlocal
+var mainWindow Option<LogsWindow> = .None
+
+/// Returns the window when it is open.
+fn currentWindow() Option<LogsWindow> {
+    mainWindow.With(fn(window Option<LogsWindow>) Option<LogsWindow> { window })
+}
+
+/// Returns the window, opening it when there is none.
+fn ensureWindow(host sinty.AppHost) LogsWindow {
+    match currentWindow() {
+        Some(window): { return window }
+        None: {}
+    }
+    const made = newLogsWindow(host)
+    mainWindow.Edit(fn(&window Option<LogsWindow>) void capture(made) { window = .Some(made) })
+    const key = sinty.WidgetKey(made.Shell.Window)
+    discard made.Shell.Window.OnDestroy(fn() void capture($key) {
+        mainWindow.Edit(fn(&window Option<LogsWindow>) void capture(key) {
+            const mine = match window {
+                Some(shown): shown.key() == key
+                None: false
+            }
+            if mine { window = .None }
+        })
+    })
+    made
+}
+
+fn isLogsWindow(window sit.Window) bool {
+    const shown = currentWindow() else { return false }
+    shown.key() == sinty.WidgetKey(window)
+}
+
+/// Shows the window on a source.
+fn showSource(host sinty.AppHost, source String) void {
+    const window = ensureWindow(host)
+    window.Shell.Present()
+    window.ShowSource(source)
+}
+
+fn showWindow(&state logsApp) void {
+    const source = replace state.pending with ""
+    if source != "" {
+        showSource(state.host, source)
+        return
+    }
+    ensureWindow(state.host).Shell.Present()
+}
+
+fn setupMenu(host sinty.AppHost) void {
+    const menu = sit.NewMenu()
+
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Export…"), "win.export")]))
+    file.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Close Window"), "win.close"),
+        sinty.NewMenuLine(tr("Quit"), "app.quit")
+    ]))
+    menu.AppendSubmenu(.Some(tr("File")), file)
+
+    const change = sit.NewMenu()
+    change.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Copy Message"), "win.copy"),
+        sinty.NewMenuLine(tr("Find"), "win.find")
+    ]))
+    change.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Settings"), "app.settings")]))
+    menu.AppendSubmenu(.Some(tr("Edit")), change)
+
+    const shown = sit.NewMenu()
+    if logs.JournalAvailable() {
+        shown.AppendSection(.None, sinty.MenuOf([
+            sinty.NewMenuLine(tr("All Messages"), "win.source('journal')"),
+            sinty.NewMenuLine(tr("Problems"), "win.source('errors')"),
+            sinty.NewMenuLine(tr("Kernel"), "win.source('kernel')"),
+            sinty.NewMenuLine(tr("Your Apps"), "win.source('user')")
+        ]))
+    }
+    shown.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Everything"), "win.level(7)"),
+        sinty.NewMenuLine(tr("Notices and Above"), "win.level(5)"),
+        sinty.NewMenuLine(tr("Warnings and Errors"), "win.level(4)"),
+        sinty.NewMenuLine(tr("Errors Only"), "win.level(3)")
+    ]))
+    shown.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Follow New Messages"), "win.follow"),
+        sinty.NewMenuLine(tr("Reload"), "win.reload")
+    ]))
+    shown.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Show Sidebar"), "win.toggle-sidebar")]))
+    menu.AppendSubmenu(.Some(tr("View")), shown)
+
+    const application = host.Application
+    application.SetMenubar(menu)
+    discard host.AddCommand("settings", fn() void { discard sinty.OpenAppSettings(applicationId()) })
+    discard host.AddValueCommand("show-source", "s", fn(source sinty.Variant) void capture(host) {
+        showSource(host, source.Text())
+    })
+    application.SetAccels("app.quit", ["<Control>q"])
+    application.SetAccels("app.settings", ["<Control>comma"])
+    application.SetAccels("win.export", ["<Control>s"])
+    application.SetAccels("win.close", ["<Control>w"])
+    application.SetAccels("win.find", ["<Control>f"])
+    application.SetAccels("win.reload", ["F5"])
+    application.SetAccels("win.toggle-sidebar", ["F9"])
+}

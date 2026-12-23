@@ -8,17 +8,26 @@ Logs for the [Singularity Desktop Environment](https://github.com/singularityos-
 
 ## Requirements
 
-- [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- GTK4, libgee-0.8, json-glib-1.0
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- Foundation SDK 1.7.0
+- Meson and Ninja
+- SIT and libsingularity
 
-## Build & Install
+## Build and install
 
 ```sh
 meson setup build
 meson compile -C build
 meson install -C build
+```
+
+The Foundation workspace is at the repository root. Meson builds the
+`singularity-logs` member by default. Distributors can pass an existing executable
+with `-Dfoundation_binary=/absolute/path/to/singularity-logs`.
+
+## Tests
+
+```sh
+foundationc test logs --backend llvm
 ```
 
 ## License

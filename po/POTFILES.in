@@ -1,5 +1,5 @@
-src/app.vala
-src/window.vala
-src/sources.vala
-src/search.vala
-widget/errors_widget.vala
+legacy/src/app.vala
+legacy/src/window.vala
+legacy/src/sources.vala
+legacy/src/search.vala
+legacy/widget/errors_widget.vala

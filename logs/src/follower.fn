@@ -1,0 +1,88 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+@threadlocal
+var followers col.Map<fn(Entry) void> = col.NewMap<fn(Entry) void>()
+
+@threadlocal
+var followerSerial i32 = 0
+
+/// Reads new journal messages as they arrive, on a worker, until it is stopped.
+struct Follower {
+    key String
+    source concurrent.CancellationSource
+
+    /// Stops following; no message arrives afterwards.
+    fn Stop(self) void {
+        const key = text.Copy(self.key)
+        followers.Edit(fn(&all col.Map<fn(Entry) void>) void capture(key) { discard all.Remove(key) })
+        self.source.Cancel()
+    }
+}
+
+/// Starts following the journal, or returns nothing when it cannot be opened.
+fn StartFollower(matches texts.List, kernel bool, userOnly bool, $entry fn(Entry) void) Option<Follower> {
+    if !JournalAvailable() return .None
+    const wanted = joinMatches(QueryMatches(matches, kernel, 7, ""))
+    const key = followerSerial.Edit(fn(&serial i32) String {
+        serial += 1
+        "follower-" + format.I32(serial)
+    })
+    var pending Option<fn(Entry) void> = .Some($entry)
+    followers.Edit(fn(&all col.Map<fn(Entry) void>) void capture(key, &pending) {
+        const handler = replace pending with .None else { return }
+        all.Set(key, $handler)
+    })
+    const source = concurrent.NewCancellationSource()
+    const dispatcher = sit.GetUiDispatcher()
+    const name = key + ""
+    discard sinty.RunCancellable<bool>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) bool capture($wanted, userOnly, $dispatcher, $name) {
+            followJournal(stop, wanted, userOnly, dispatcher, name)
+        },
+        fn(ended bool) void { discard ended }
+    )
+    .Some(Follower { key = key source = $source })
+}
+
+fn followJournal(
+    stop concurrent.Cancellation,
+    wanted String,
+    userOnly bool,
+    dispatcher sit.UiDispatcher,
+    key String
+) bool {
+    const matches = texts.NewCText(wanted)
+    // SAFETY: the journal stays on this thread and is closed once at the end.
+    unsafe {
+        const journal = journalFollow(if userOnly { 1 } else { 0 }, matches.Pointer())
+        if isNull(journal) return false
+        while !stop.IsRequested() {
+            const entries = takeEntries(journalWait(journal, 250000))
+            if entries.Len() == 0 continue
+            const name = key + ""
+            dispatcher.Post(fn() void capture($entries, $name) { deliver(name, entries) })
+        }
+        journalClose(journal)
+    }
+    true
+}
+
+fn deliver(key String, entries col.Vec<Entry>) void {
+    var index = 0
+    while index < entries.Len() {
+        const entry = col.At<Entry>(entries, index)
+        followers.With(fn(all col.Map<fn(Entry) void>) void capture(key, entry) {
+            discard all.Visit(key, fn(handler fn(Entry) void) void capture(entry) { handler(entry) })
+        })
+        index += 1
+    }
+}

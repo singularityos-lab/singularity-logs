@@ -1,0 +1,19 @@
+package main
+
+import sinty.i18n
+import sit.gio as gio
+
+fn domainName() String { "singularity-logs" }
+
+fn applicationId() String { "dev.sinty.logs" }
+
+/// Translates a message of the application.
+fn tr(message String) String { i18n.TrIn(domainName(), message) }
+
+/// Translates a message that depends on a count and fills the count in.
+fn counted(one String, many String, count i32) String {
+    fill(i18n.TrNIn(domainName(), one, many, count), [gio.PrintfD(i64.From(count))])
+}
+
+/// Fills a message with values.
+fn fill(message String, values [gio.PrintfArg]) String { gio.StrdupPrintf(message, values) }

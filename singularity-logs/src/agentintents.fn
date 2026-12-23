@@ -1,0 +1,336 @@
+package main
+
+import logs
+import sinty
+import sinty.collections as col
+import sinty.json as jsonwriter
+import sit.gio as gio
+import std.text
+import texts
+
+fn levelId(priority i32) String {
+    if priority <= 2 return "critical"
+    if priority == 3 return "error"
+    if priority == 4 return "warning"
+    if priority == 5 return "notice"
+    if priority == 6 return "info"
+    "debug"
+}
+
+fn maxPriority(level String) Option<i32> {
+    if level == "" return .Some(7)
+    if level == "all" return .Some(7)
+    if level == "info" return .Some(6)
+    if level == "notice" return .Some(5)
+    if level == "warning" return .Some(4)
+    if level == "error" return .Some(3)
+    if level == "critical" return .Some(2)
+    .None
+}
+
+fn knownSources() texts.List {
+    var list = texts.NewList()
+    if logs.JournalAvailable() {
+        list.Append("journal")
+        list.Append("errors")
+        list.Append("user")
+    }
+    list.Append("kernel")
+    if logs.SealedAvailable() { list.Append("sealed") }
+    if logs.CrashesAvailable() { list.Append("crashes") }
+    const files = logs.LogFiles()
+    var index = 0
+    while index < files.Len() {
+        list.Append("file:" + files.At(index))
+        index += 1
+    }
+    list
+}
+
+fn sourceProblem(source String) Option<logs.Failure> {
+    if text.StartsWith(source, "file:") {
+        const file = texts.Slice(source, 5, text.ByteLen(source))
+        if logs.LogFiles().Contains(file) return .None
+        return .Some(logs.NewFailure(.NotFound, file + " is not one of the log files; see logs_sources"))
+    }
+    if source == "sealed" || source == "crashes" {
+        if !logs.CrashLockRequired() return .None
+        return .Some(logs.NewFailure(
+            .PermissionDenied,
+            "startup and crash records are locked; the person can unlock them in Logs"
+        ))
+    }
+    if source == "kernel" return .None
+    if logs.JournalAvailable() && isJournal(source) return .None
+    .Some(logs.NewFailure(.NotFound, "no source " + source + "; see logs_sources"))
+}
+
+fn loadSource(source String, boot i32, $done fn(Result<col.Vec<logs.Entry>, logs.Failure>) void) void {
+    match sourceProblem(source) {
+        Some(problem): {
+            done(.Err(logs.NewFailure(problem.Kind, problem.Message)))
+            return
+        }
+        None: {}
+    }
+    readSource(source, boot, fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void capture($done) {
+        match result {
+            Ok(_): {}
+            Err(problem): {
+                if problem.Message == lockedKernel() {
+                    done(.Err(logs.NewFailure(
+                        .PermissionDenied,
+                        "kernel messages need the person to unlock them in Logs"
+                    )))
+                    return
+                }
+            }
+        }
+        done(result)
+    })
+}
+
+fn failureOf(kind logs.FailureKind) sinty.IntentFailure {
+    match kind {
+        Failed: .Failed
+        NotFound: .NotFound
+        PermissionDenied: .PermissionDenied
+    }
+}
+
+fn addText(&writer jsonwriter.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn addEntry(&writer jsonwriter.Writer, entry logs.Entry) void {
+    writer.BeginObject()
+    match entry.LocalTime() {
+        Some(when): {
+            const written = when.FormatIso8601() else { "" }
+            addText(&writer, "time", written)
+        }
+        None: {}
+    }
+    addText(&writer, "level", levelId(entry.Priority))
+    if entry.Source != "" { addText(&writer, "source", entry.Source) }
+    const message = shortened(entry.Message, 2000)
+    addText(&writer, "message", if text.ByteLen(entry.Message) > 2000 { message + "..." } else { message })
+    writer.EndObject()
+}
+
+struct readRequest {
+    source String
+    level i32
+    query String
+    limit i32
+    boot i32
+    since i64
+}
+
+fn smallNumber(value i64) i32 {
+    const number = i32.From(value) else { 0 }
+    number
+}
+
+fn readLog(host sinty.AppHost, call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    const named = gio.StrStrip(sinty.AgentText(&arguments, "source"))
+    const fallback = if logs.JournalAvailable() { "journal" } else { "kernel" }
+    const level = gio.StrStrip(sinty.AgentText(&arguments, "level"))
+    const priority = maxPriority(level) else {
+        sinty.FailIntent(call, .InvalidArgument, "unknown level " + level)
+        return
+    }
+    const minutes = sinty.AgentNumber(&arguments, "since_minutes", -1, -1, 5256000)
+    const request = readRequest {
+        source = if named != "" { named } else { fallback }
+        level = priority
+        query = gio.Utf8Casefold(gio.StrStrip(sinty.AgentText(&arguments, "query")))
+        limit = smallNumber(sinty.AgentNumber(&arguments, "limit", 50, 1, 500))
+        boot = smallNumber(sinty.AgentNumber(&arguments, "boot", 0, -100000, 100000))
+        since = if minutes < 0 { 0 } else { gio.GetRealTime() - minutes * 60000000 }
+    }
+    const kept = sinty.KeepAgentCall(call)
+    const source = text.Copy(request.source)
+    host.Hold()
+    loadSource(source, request.boot, fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void
+        capture(host, $request, $kept) {
+            match result {
+                Ok(entries): sinty.ReplyIntent(kept, readAnswer(request, entries))
+                Err(problem): sinty.FailIntent(kept, failureOf(problem.Kind), problem.Message)
+            }
+            host.Release()
+        })
+}
+
+fn readAnswer(request readRequest, entries col.Vec<logs.Entry>) String {
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "source", request.source)
+    writer.SetMemberName("scanned")
+    writer.AddIntValue(i64.From(entries.Len()))
+    addText(&writer, "order", "newest first")
+    writer.SetMemberName("entries")
+    writer.BeginArray()
+    var picked = 0
+    var index = entries.Len() - 1
+    while index >= 0 && picked < request.limit {
+        entries.Visit(index, fn(entry logs.Entry) void capture(request, &writer, &picked) {
+            if !isWanted(request, entry) return
+            addEntry(&writer, entry)
+            picked += 1
+        })
+        index -= 1
+    }
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn isWanted(request readRequest, entry logs.Entry) bool {
+    if request.since > 0 && entry.Time > 0 && entry.Time < request.since return false
+    matchesFilter(entry, request.level, request.query)
+}
+
+struct problemSearch {
+    sources texts.List
+    found col.Vec<logs.Entry>
+    skipped texts.List
+    limit i32
+}
+
+fn listProblems(host sinty.AppHost, call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    var sources = texts.NewList()
+    sources.Append(if logs.JournalAvailable() { "errors" } else { "kernel" })
+    const files = logs.LogFiles()
+    var index = 0
+    while index < files.Len() {
+        sources.Append("file:" + files.At(index))
+        index += 1
+    }
+    host.Hold()
+    collectProblems(host, sinty.KeepAgentCall(call), 0, problemSearch {
+        sources = sources
+        found = col.NewVec<logs.Entry>()
+        skipped = texts.NewList()
+        limit = smallNumber(sinty.AgentNumber(&arguments, "limit", 30, 1, 200))
+    })
+}
+
+/// Reads the sources one after the other and answers with the errors and warnings of all.
+fn collectProblems(host sinty.AppHost, call sinty.AgentCall, index i32, search problemSearch) void {
+    if index >= search.sources.Len() {
+        sinty.ReplyIntent(call, problemsAnswer(search))
+        host.Release()
+        return
+    }
+    const source = search.sources.At(index)
+    const kept = sinty.KeepAgentCall(call)
+    const known = copySearch(search)
+    const name = text.Copy(source)
+    loadSource(source, 0, fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void
+        capture(host, index, $kept, $known, $name) {
+            var next = copySearch(known)
+            match result {
+                Ok(entries): entries.Each(fn(_ i32, entry logs.Entry) void capture(&next) {
+                    if entry.Priority <= 4 { next.found.Push(entry.Clone()) }
+                })
+                Err(problem): next.skipped.Append(name + ": " + problem.Message)
+            }
+            collectProblems(host, kept, index + 1, next)
+        })
+}
+
+fn copySearch(search problemSearch) problemSearch {
+    problemSearch {
+        sources = copyNames(search.sources)
+        found = col.CloneVec<logs.Entry>(search.found)
+        skipped = copyNames(search.skipped)
+        limit = search.limit
+    }
+}
+
+fn newestFirst(first logs.Entry, second logs.Entry) i32 {
+    if first.Time > second.Time return -1
+    if first.Time < second.Time return 1
+    0
+}
+
+fn problemsAnswer(search problemSearch) String {
+    var found = col.CloneVec<logs.Entry>(search.found)
+    found.Sort(newestFirst)
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("problems")
+    writer.BeginArray()
+    const limit = search.limit
+    found.Each(fn(index i32, entry logs.Entry) void capture(limit, &writer) {
+        if index < limit { addEntry(&writer, entry) }
+    })
+    writer.EndArray()
+    writer.SetMemberName("total")
+    writer.AddIntValue(i64.From(found.Len()))
+    if search.skipped.Len() > 0 {
+        writer.SetMemberName("not_read")
+        writer.BeginArray()
+        var index = 0
+        while index < search.skipped.Len() {
+            writer.AddStringValue(search.skipped.At(index))
+            index += 1
+        }
+        writer.EndArray()
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn listSources(call sinty.AgentCall) void {
+    var writer = jsonwriter.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("sources")
+    writer.BeginArray()
+    const sources = knownSources()
+    var index = 0
+    while index < sources.Len() {
+        writer.AddStringValue(sources.At(index))
+        index += 1
+    }
+    writer.EndArray()
+    writer.SetMemberName("journal")
+    writer.AddBooleanValue(logs.JournalAvailable())
+    writer.SetMemberName("records_locked")
+    writer.AddBooleanValue(logs.CrashLockRequired())
+    writer.EndObject()
+    sinty.ReplyIntent(call, writer.Text())
+}
+
+/// Offers the logs to the system agent.
+fn installIntents(host sinty.AppHost) void {
+    host.AddIntent(
+        "logs_sources",
+        "The logs this computer keeps that Logs can read: the system journal, kernel messages, startup and update " +
+            "records, crash reports and log files.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        .Read,
+        listSources
+    )
+    host.AddIntent(
+        "logs_read",
+        "Read one log, newest first, filtered by level, words and time. source comes from logs_sources.",
+        "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"level\":{\"type\":\"string\"," +
+            "\"enum\":[\"all\",\"info\",\"notice\",\"warning\",\"error\",\"critical\"]},\"query\":{\"type\":\"string\"}," +
+            "\"since_minutes\":{\"type\":\"integer\"},\"boot\":{\"type\":\"integer\"," +
+            "\"description\":\"0 is this boot, -1 the one before\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read,
+        fn(call sinty.AgentCall) void capture(host) { readLog(host, call) }
+    )
+    host.AddIntent(
+        "logs_problems",
+        "Recent errors and warnings across the logs of this boot, newest first, to find out what went wrong.",
+        "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}",
+        .Read,
+        fn(call sinty.AgentCall) void capture(host) { listProblems(host, call) }
+    )
+}

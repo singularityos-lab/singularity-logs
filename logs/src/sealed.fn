@@ -1,0 +1,67 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.path
+import texts
+
+fn SealedRing() String { "/var/lib/sealedlog/ring" }
+
+fn SealedFolder() String { "/var/log/sealedlog" }
+
+fn SealedKey() String { path.Join(gio.XdgUserDataDir(), "sealedlog/reader.key") }
+
+/// Tells whether this computer keeps a sealed startup log this person can open.
+fn SealedAvailable() bool {
+    // SAFETY: the call takes nothing.
+    unsafe {
+        if sealedSupported() == 0 return false
+    }
+    sinty.FileExists(SealedKey()) && (sinty.FileExists(SealedRing()) || sinty.IsFolder(SealedFolder()))
+}
+
+/// Reads a sealed log; an empty ring, cold folder or dictionary means the one of the system.
+fn CollectSealed(key String, ring String, cold String, dictionary String) Result<col.Vec<Entry>, Failure> {
+    const keyPath = texts.NewCText(key)
+    const ringPath = texts.NewCTextOrNull(ring)
+    const coldPath = texts.NewCTextOrNull(cold)
+    const words = texts.NewCTextOrNull(dictionary)
+    var entries = col.NewVec<Entry>()
+    var code i32 = 0
+    // SAFETY: the texts and the code outlive the call; the answer is released with its reader.
+    unsafe {
+        const base = sealedRead(
+            keyPath.Pointer(),
+            ringPath.Pointer(),
+            coldPath.Pointer(),
+            words.Pointer(),
+            addressOf(code)
+        )
+        const found = recordsOf(base) else { return .Err(NewFailure(.Failed, gio.ErrorStringForErrno(12))) }
+        var list = found
+        while code >= 0 {
+            const time = list.Next()
+            if time == "" break
+            var entry = newEntry()
+            entry.Time = numberOf(time)
+            entry.Priority = intOf(list.Next())
+            const sequence = list.Next()
+            entry.Source = list.Next()
+            entry.Message = list.Next()
+            entry.setField("BOOT", list.Next())
+            entry.setField("SEQ", sequence)
+            entries.Push($entry)
+        }
+    }
+    if code < 0 return .Err(NewFailure(.Failed, gio.ErrorStringForErrno(0 - code)))
+    .Ok(entries)
+}
+
+/// Reads the sealed log of this computer on a worker.
+fn ReadSealed($done fn(Result<col.Vec<Entry>, Failure>) void) void {
+    discard sinty.RunWithResult<Result<col.Vec<Entry>, Failure>>(
+        fn() Result<col.Vec<Entry>, Failure> { CollectSealed(SealedKey(), "", "", "") },
+        $done
+    )
+}

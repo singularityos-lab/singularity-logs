@@ -1,0 +1,61 @@
+package logs
+
+import std.text
+import texts
+
+extern c fn journalAvailable() i32 as singularity_logs_journal_available
+
+extern c fn journalRead(currentUser i32, matches *const u8, limit i32) *u8 as singularity_logs_journal_read
+
+extern c fn journalValues(field *const u8) *u8 as singularity_logs_journal_values
+
+extern c fn journalBoots() *u8 as singularity_logs_journal_boots
+
+extern c fn journalFollow(currentUser i32, matches *const u8) *void as singularity_logs_journal_follow
+
+extern c fn journalWait(journal *void, limit u64) *u8 as singularity_logs_journal_wait
+
+extern c fn journalClose(journal *void) void as singularity_logs_journal_close
+
+extern c fn kmsgRead(path *const u8) *u8 as singularity_logs_kmsg_read
+
+extern c fn sealedSupported() i32 as singularity_logs_sealed_supported
+
+extern c fn sealedRead(
+    key *const u8,
+    ring *const u8,
+    cold *const u8,
+    dictionary *const u8,
+    code *i32
+) *u8 as singularity_logs_sealed_read
+
+extern c fn releaseRecords(data *void) void as singularity_logs_release
+
+/// Reads the texts of a native answer one after the other; an empty text ends a group.
+struct records {
+    base *u8
+    offset usize
+
+    fn drop(&self) void {
+        // SAFETY: the answer came from the native reader and is released once here.
+        unsafe { releaseRecords(pointerCast<*void>(self.base)) }
+    }
+
+    fn Next(&self) String {
+        // SAFETY: the reader ends every group with an empty text, and callers stop at it.
+        unsafe {
+            const pointer = pointerCast<*const u8>(self.base + self.offset)
+            const value = texts.TextFromPointer(pointer)
+            self.offset += usize.From(text.ByteLen(value)) + 1
+            return value
+        }
+    }
+}
+
+fn recordsOf(base *u8) Option<records> {
+    // SAFETY: only compares the pointer with null.
+    unsafe {
+        if isNull(base) return .None
+    }
+    .Some(records { base = base offset = 0 })
+}

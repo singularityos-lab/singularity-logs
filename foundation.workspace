@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member logs logs library
+member logswidget widget library
+member singularity-logs singularity-logs

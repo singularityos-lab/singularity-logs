@@ -1,0 +1,156 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.path
+import std.text
+import texts
+
+fn CrashFolder() String { "/var/log/pstore" }
+
+/// Tells whether the kernel logs saved at crashes can be read.
+fn CrashesAvailable() bool { sinty.IsFolder(CrashFolder()) && gio.Access(CrashFolder(), 5) == 0 }
+
+/// Reads the time a crash folder is named after, such as 20260926-100005.
+fn crashTime(name String) i64 {
+    if text.ByteLen(name) != 15 || texts.Slice(name, 8, 9) != "-" return 0
+    const when = gio.NewDateTimeLocal(
+        intOf(texts.Slice(name, 0, 4)),
+        intOf(texts.Slice(name, 4, 6)),
+        intOf(texts.Slice(name, 6, 8)),
+        intOf(texts.Slice(name, 9, 11)),
+        intOf(texts.Slice(name, 11, 13)),
+        sinty.ParseDouble(texts.Slice(name, 13, 15))
+    ) else { return 0 }
+    when.ToUnix() * 1000000
+}
+
+fn sortedNames(folder String) col.Vec<String> {
+    var names = col.NewVec<String>()
+    const found = sinty.FolderNames(folder)
+    var index = 0
+    while index < found.Len() {
+        names.Push(found.At(index))
+        index += 1
+    }
+    names.Sort(fn(first String, second String) i32 { text.Compare(first, second) })
+    names
+}
+
+/// Reads the kernel logs saved at crashes on a worker, each after a line that says so.
+fn ReadCrashes($done fn(Result<col.Vec<Entry>, Failure>) void) void {
+    const heading = tr("The system stopped unexpectedly. Kernel log saved before the restart:")
+    discard sinty.RunWithResult<Result<col.Vec<Entry>, Failure>>(
+        fn() Result<col.Vec<Entry>, Failure> capture($heading) { crashEntries(heading) },
+        $done
+    )
+}
+
+fn crashEntries(heading String) Result<col.Vec<Entry>, Failure> {
+    var entries = col.NewVec<Entry>()
+    const crashes = sortedNames(CrashFolder())
+    var index = 0
+    while index < crashes.Len() {
+        const crash = col.TextAt(crashes, index)
+        index += 1
+        const folder = path.Join(CrashFolder(), crash)
+        if !sinty.IsFolder(folder) continue
+        const when = crashTime(crash)
+        var head = newEntry()
+        head.Time = when
+        head.Priority = 2
+        head.Source = "pstore"
+        head.Message = text.Copy(heading)
+        head.setField("CRASH", crash)
+        entries.Push($head)
+        const files = sortedNames(folder)
+        var at = 0
+        while at < files.Len() {
+            const name = col.TextAt(files, at)
+            at += 1
+            const file = path.Join(folder, name)
+            if !isReadable(file) continue
+            const contents = readContents(file) else problem { return .Err(problem) }
+            const lines = ParseKernelLog(contents)
+            var line = 0
+            while line < lines.Len() {
+                var entry = col.At<Entry>(lines, line)
+                entry.Time = when
+                entry.Source = "pstore"
+                entry.setField("CRASH", crash)
+                entry.setField("FILE", name)
+                entries.Push($entry)
+                line += 1
+            }
+        }
+    }
+    .Ok(entries)
+}
+
+@threadlocal
+var crashesUnlocked bool = false
+
+fn crashAction() String { "dev.sinty.logs.read-crashes" }
+
+fn crashPolicy() String { "/usr/share/polkit-1/actions/dev.sinty.logs.policy" }
+
+/// Tells whether crash and startup records wait for the person to confirm who they are.
+fn CrashLockRequired() bool {
+    if crashesUnlocked.With(fn(unlocked bool) bool { unlocked }) return false
+    sinty.FileExists(crashPolicy())
+}
+
+/// Returns the offset after the last closing parenthesis, which ends the program name.
+fn lastClose(value String) u64 {
+    var at = text.ByteLen(value)
+    while at > 0 && texts.ByteAt(value, at - 1) != 41 { at -= 1 }
+    at
+}
+
+fn processStartTime() u64 {
+    const stat = sinty.ReadTextFile("/proc/self/stat")
+    const end = lastClose(stat)
+    const rest = texts.Fields(textFrom(stat, end))
+    if rest.Len() <= 19 return 0
+    const started = texts.ParseUnsigned(rest.At(19), 10, 64) else { return 0 }
+    started
+}
+
+/// Asks the person to confirm who they are; the answer stays for this run of the application.
+fn UnlockCrashes($done fn(Result<bool, Failure>) void) void {
+    const bus = sinty.SystemBus() else {
+        done(.Err(NewFailure(.Failed, gio.ErrorStringForErrno(111))))
+        return
+    }
+    const process = u32.From(sinty.ProcessId()) else { 0 }
+    var details = sinty.NewVariantBuilder("a{sv}")
+    details.AddEntry("pid", sinty.VariantUint32(process))
+    details.AddEntry("start-time", sinty.VariantUint64(processStartTime()))
+    var none = sinty.NewVariantBuilder("a{ss}")
+    var arguments = sinty.NewVariantBuilder("((sa{sv})sa{ss}us)")
+    arguments.Add(sinty.VariantTuple2(sinty.VariantText("unix-process"), details.End()))
+    arguments.Add(sinty.VariantText(crashAction()))
+    arguments.Add(none.End())
+    arguments.Add(sinty.VariantUint32(1))
+    arguments.Add(sinty.VariantText(""))
+    bus.CallWith(
+        "org.freedesktop.PolicyKit1",
+        "/org/freedesktop/PolicyKit1/Authority",
+        "org.freedesktop.PolicyKit1.Authority",
+        "CheckAuthorization",
+        arguments.End(),
+        0,
+        2147483647,
+        fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+            match reply {
+                Some(answer): {
+                    const allowed = answer.At(0).At(0).Bool()
+                    crashesUnlocked.Edit(fn(&unlocked bool) void capture(allowed) { unlocked = allowed })
+                    done(.Ok(allowed))
+                }
+                None: { done(.Err(NewFailure(.Failed, problem))) }
+            }
+        }
+    )
+}

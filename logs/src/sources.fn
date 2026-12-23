@@ -1,0 +1,468 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sinty.json as jsonvalue
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json
+import std.path
+import std.text
+import texts
+import users
+
+/// Translates a message of the application.
+fn tr(message String) String { i18n.TrIn("singularity-logs", message) }
+
+/// One message of a log, with the fields its source keeps as NAME=value.
+struct Entry implements col.Cloner<Entry> {
+    Time i64
+    Priority i32
+    Source String
+    Message String
+    fields texts.List
+
+    fn Clone(self) Entry {
+        Entry {
+            Time = self.Time
+            Priority = self.Priority
+            Source = text.Copy(self.Source)
+            Message = text.Copy(self.Message)
+            fields = copyTexts(self.fields)
+        }
+    }
+
+    /// Returns a field, or nothing when the message has none of that name.
+    fn Field(self, name String) Option<String> {
+        const prefix = name + "="
+        var index = self.fields.Len() - 1
+        while index >= 0 {
+            const field = self.fields.At(index)
+            if text.StartsWith(field, prefix) {
+                return .Some(texts.Slice(field, text.ByteLen(prefix), text.ByteLen(field)))
+            }
+            index -= 1
+        }
+        .None
+    }
+
+    fn fieldOr(self, name String, fallback String) String {
+        const found = self.Field(name) else { return text.Copy(fallback) }
+        found
+    }
+
+    fn setField(&self, name String, value String) void { self.fields.Append(name + "=" + value) }
+
+    fn LevelLabel(self) String {
+        if self.Priority <= 2 return tr("Critical")
+        if self.Priority == 3 return tr("Error")
+        if self.Priority == 4 return tr("Warning")
+        if self.Priority == 5 return tr("Notice")
+        if self.Priority == 6 return tr("Info")
+        tr("Debug")
+    }
+
+    fn LevelClass(self) String {
+        if self.Priority <= 3 return "logs-error"
+        if self.Priority == 4 return "logs-warning"
+        if self.Priority == 5 return "logs-notice"
+        "logs-info"
+    }
+
+    /// Returns the local time of the message, or nothing when it is not known.
+    fn LocalTime(self) Option<gio.DateTime> {
+        if self.Time <= 0 return .None
+        const second = gio.NewDateTimeFromUnixLocal(self.Time / 1000000) else { return .None }
+        second.Add(self.Time % 1000000)
+    }
+
+    /// Formats the time of the message, or returns an empty text when it is not known.
+    fn FormatTime(self, pattern String) String {
+        const when = self.LocalTime() else { return "" }
+        const written = when.Format(pattern) else { "" }
+        written
+    }
+
+    /// Fills the message, the time, the priority and the source from the fields.
+    fn finish(&self) void {
+        self.Message = self.fieldOr("MESSAGE", "")
+        match self.Field("__REALTIME_TIMESTAMP") {
+            Some(value): { self.Time = gio.AsciiStrtoll(value, 10).Value }
+            None: {}
+        }
+        match self.Field("PRIORITY") {
+            Some(value): { self.Priority = intOf(value) }
+            None: {}
+        }
+        const command = self.fieldOr("_COMM", "")
+        const unit = self.fieldOr("_SYSTEMD_UNIT", command)
+        self.Source = self.fieldOr("SYSLOG_IDENTIFIER", unit)
+        if self.fieldOr("_TRANSPORT", "") == "kernel" { self.Source = "kernel" }
+    }
+}
+
+fn newEntry() Entry { Entry { Time = 0 Priority = 6 Source = "" Message = "" fields = texts.NewList() } }
+
+fn copyTexts(list texts.List) texts.List {
+    var copy = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        copy.Append(list.At(index))
+        index += 1
+    }
+    copy
+}
+
+fn intOf(value String) i32 {
+    const found = i32.From(gio.AsciiStrtoll(value, 10).Value) else { 0 }
+    found
+}
+
+fn compareTimes(first Entry, second Entry) i32 {
+    if first.Time < second.Time return -1
+    if first.Time > second.Time return 1
+    0
+}
+
+/// One start of the computer; index 0 is the current one, -1 the one before.
+struct Boot implements col.Cloner<Boot> {
+    Index i32
+    Id String
+    First i64
+    Last i64
+
+    fn Clone(self) Boot { Boot { Index = self.Index Id = text.Copy(self.Id) First = self.First Last = self.Last } }
+}
+
+/// Says why a log could not be read.
+enum FailureKind {
+    Failed
+    NotFound
+    PermissionDenied
+}
+
+struct Failure {
+    Kind FailureKind
+    Message String
+}
+
+fn NewFailure(kind FailureKind, message String) Failure { Failure { Kind = kind Message = text.Copy(message) } }
+
+/// The most messages read from one log.
+fn EntryLimit() i32 { 6000 }
+
+/// Tells whether the systemd journal is here and can be opened.
+fn JournalAvailable() bool {
+    // SAFETY: the call takes nothing and closes what it opens.
+    unsafe { return journalAvailable() != 0 }
+}
+
+/// Reads one line of journalctl -o json.
+fn ParseJournalJson(line String) Option<Entry> {
+    if gio.StrStrip(line) == "" return .None
+    const parsed = json.Parse(line) else { return .None }
+    const members = match parsed {
+        Object(found): found
+        _: { return .None }
+    }
+    var object = members
+    var entry = newEntry()
+    while true {
+        const member = object.PopFront() else { break }
+        const json.ObjectEntry { Key as name Value as value } = member
+        match value {
+            Text(content): { entry.setField(name, content) }
+            Number(spelled): { entry.setField(name, spelled) }
+            Bool(flag): { entry.setField(name, if flag { "TRUE" } else { "FALSE" }) }
+            Array(items): { if name == "MESSAGE" { entry.setField(name, byteMessage($items)) } }
+            _: {}
+        }
+    }
+    entry.finish()
+    .Some(entry)
+}
+
+/// Joins a message the journal wrote as a list of byte values.
+fn byteMessage($items own json.Array) String {
+    var values = items
+    const reserved = bytes.NewBuilder(16777216) else { return "" }
+    var builder = reserved
+    while true {
+        const value = values.PopFront() else { break }
+        const code = u64.From(jsonvalue.IntOf(value) & 255) else { 0 }
+        discard builder.WriteByte(code)
+    }
+    const data = builder.Finish() else { return "" }
+    texts.MadeValid(data)
+}
+
+/// Builds an entry from journal fields, each NAME=value.
+fn ParseFields(fields texts.List, realtime u64) Entry {
+    var entry = newEntry()
+    var index = 0
+    while index < fields.Len() {
+        const field = fields.At(index)
+        index += 1
+        const name = texts.Cut(field, "=")
+        if name.Found && name.Before != "" { entry.fields.Append($field) }
+    }
+    if realtime > 0 { entry.setField("__REALTIME_TIMESTAMP", format.U64(realtime)) }
+    entry.finish()
+    entry
+}
+
+/// Returns the journal match a source stands for.
+fn MatchArguments(source String) texts.List {
+    var matches = texts.NewList()
+    if text.StartsWith(source, "unit:") { matches.Append("_SYSTEMD_UNIT=" + textFrom(source, 5)) }
+    if text.StartsWith(source, "ident:") { matches.Append("SYSLOG_IDENTIFIER=" + textFrom(source, 6)) }
+    matches
+}
+
+fn textFrom(value String, start u64) String { texts.Slice(value, start, text.ByteLen(value)) }
+
+/// Adds the kernel, priority and boot conditions to journal matches; an empty boot means every one.
+fn QueryMatches(matches texts.List, kernel bool, maxPriority i32, boot String) texts.List {
+    var all = copyTexts(matches)
+    if kernel { all.Append("_TRANSPORT=kernel") }
+    if maxPriority < 7 {
+        var priority = 0
+        while priority <= maxPriority {
+            all.Append("PRIORITY=" + format.I32(priority))
+            priority += 1
+        }
+    }
+    if boot != "" { all.Append("_BOOT_ID=" + boot) }
+    all
+}
+
+/// Returns the name shown for a service source.
+fn SourceName(source String) String {
+    if text.StartsWith(source, "unit:") {
+        const unit = textFrom(source, 5)
+        if text.EndsWith(unit, ".service") return texts.Slice(unit, 0, text.ByteLen(unit) - 8)
+        return unit
+    }
+    if text.StartsWith(source, "ident:") return textFrom(source, 6)
+    text.Copy(source)
+}
+
+/// Returns the id of the current boot as the journal writes it, or an empty text.
+fn CurrentBootId() String {
+    texts.Replace(gio.StrStrip(sinty.ReadTextFile("/proc/sys/kernel/random/boot_id")), "-", "")
+}
+
+fn joinMatches(matches texts.List) String { texts.Join(matches, gio.UnicharToUtf8(31)) }
+
+fn takeEntry(&list records) Option<Entry> {
+    const time = list.Next()
+    if time == "" return .None
+    var fields = texts.NewList()
+    while true {
+        const field = list.Next()
+        if field == "" break
+        fields.Append($field)
+    }
+    const realtime = texts.ParseUnsigned(time, 10, 64) else { 0 }
+    .Some(ParseFields(fields, realtime))
+}
+
+fn takeEntries(base *u8) col.Vec<Entry> {
+    var entries = col.NewVec<Entry>()
+    const found = recordsOf(base) else { return entries }
+    var list = found
+    while true {
+        const entry = takeEntry(&list) else { break }
+        entries.Push($entry)
+    }
+    entries
+}
+
+fn collectEntries(userOnly bool, matches String, limit i32) col.Vec<Entry> {
+    const wanted = texts.NewCText(matches)
+    // SAFETY: the text outlives the call and the answer is released with its reader.
+    unsafe {
+        var entries = takeEntries(journalRead(if userOnly { 1 } else { 0 }, wanted.Pointer(), limit))
+        entries.Sort(compareTimes)
+        return entries
+    }
+}
+
+fn fieldValues(field String) texts.List {
+    var values = texts.NewList()
+    const name = texts.NewCText(field)
+    // SAFETY: the text outlives the call and the answer is released with its reader.
+    unsafe {
+        const found = recordsOf(journalValues(name.Pointer())) else { return values }
+        var list = found
+        while true {
+            const value = list.Next()
+            if value == "" break
+            values.Append($value)
+        }
+    }
+    values
+}
+
+fn compareBoots(first Boot, second Boot) i32 {
+    if first.First < second.First return -1
+    if first.First > second.First return 1
+    0
+}
+
+fn numberOf(value String) i64 { gio.AsciiStrtoll(value, 10).Value }
+
+/// Lists the boots of the journal, the newest first.
+fn collectBoots() col.Vec<Boot> {
+    var boots = col.NewVec<Boot>()
+    // SAFETY: the answer is released with its reader.
+    unsafe {
+        const found = recordsOf(journalBoots()) else { return boots }
+        var list = found
+        while true {
+            const id = list.Next()
+            if id == "" break
+            const first = numberOf(list.Next())
+            const last = numberOf(list.Next())
+            boots.Push(Boot { Index = 0 Id = id First = first Last = last })
+        }
+    }
+    boots.Sort(compareBoots)
+    var newestFirst = col.NewVec<Boot>()
+    var index = boots.Len() - 1
+    while index >= 0 {
+        var boot = col.At<Boot>(boots, index)
+        boot.Index = index - (boots.Len() - 1)
+        newestFirst.Push($boot)
+        index -= 1
+    }
+    newestFirst
+}
+
+/// Lists the boots of the journal on a worker, the newest first.
+fn Boots($done fn(col.Vec<Boot>) void) void {
+    if !JournalAvailable() {
+        done(col.NewVec<Boot>())
+        return
+    }
+    discard sinty.RunWithResult<col.Vec<Boot>>(fn() col.Vec<Boot> { collectBoots() }, $done)
+}
+
+fn bootIdFor(boot i32) String {
+    if boot == 0 return CurrentBootId()
+    const boots = collectBoots()
+    var index = 0
+    while index < boots.Len() {
+        const found = col.At<Boot>(boots, index)
+        if found.Index == boot return text.Copy(found.Id)
+        index += 1
+    }
+    ""
+}
+
+/// Reads the messages of one boot on a worker, the oldest first.
+fn ReadJournal(
+    boot i32,
+    kernel bool,
+    userOnly bool,
+    maxPriority i32,
+    matches texts.List,
+    $done fn(Result<col.Vec<Entry>, Failure>) void
+) void {
+    const wanted = joinMatches(QueryMatches(matches, kernel, maxPriority, ""))
+    discard sinty.RunWithResult<Result<col.Vec<Entry>, Failure>>(
+        fn() Result<col.Vec<Entry>, Failure> capture(boot, userOnly, $wanted) {
+            const id = bootIdFor(boot)
+            if id == "" return .Ok(col.NewVec<Entry>())
+            const all = if wanted == "" { "" } else { wanted + gio.UnicharToUtf8(31) }
+            .Ok(collectEntries(userOnly, all + "_BOOT_ID=" + id, EntryLimit()))
+        },
+        $done
+    )
+}
+
+/// Reads the latest errors of this boot on a worker, the newest first.
+fn RecentErrors(count i32, $done fn(col.Vec<Entry>) void) void {
+    discard sinty.RunWithResult<col.Vec<Entry>>(
+        fn() col.Vec<Entry> capture(count) {
+            const wanted = joinMatches(QueryMatches(texts.NewList(), false, 3, CurrentBootId()))
+            var entries = collectEntries(false, wanted, count)
+            entries.Reverse()
+            entries
+        },
+        $done
+    )
+}
+
+/// Lists the services and programs that wrote to the journal as sources, on a worker.
+fn Services($done fn(texts.List) void) void {
+    discard sinty.RunWithResult<texts.List>(fn() texts.List { collectServices() }, $done)
+}
+
+fn collectServices() texts.List {
+    var list = texts.NewList()
+    var names = texts.NewList()
+    const units = fieldValues("_SYSTEMD_UNIT")
+    var index = 0
+    while index < units.Len() {
+        const unit = units.At(index)
+        index += 1
+        if !text.EndsWith(unit, ".service") || text.Contains(unit, "@") continue
+        const name = SourceName("unit:" + unit)
+        if names.Contains(name) continue
+        names.Append(text.Copy(name))
+        list.Append("unit:" + unit)
+    }
+    const programs = fieldValues("SYSLOG_IDENTIFIER")
+    index = 0
+    while index < programs.Len() {
+        const name = programs.At(index)
+        index += 1
+        if name == "" || text.Contains(name, "/") || text.Contains(name, " ") || names.Contains(name) continue
+        names.Append(text.Copy(name))
+        list.Append("ident:" + name)
+    }
+    list
+}
+
+fn statusNumbers(name String) texts.List {
+    const lines = texts.Lines(sinty.ReadTextFile("/proc/self/status"))
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        if text.StartsWith(line, name + ":") return texts.Fields(textFrom(line, text.ByteLen(name) + 1))
+        index += 1
+    }
+    texts.NewList()
+}
+
+/// Lists the names of the groups of this process.
+fn GroupNames() texts.List {
+    var names = texts.NewList()
+    const groups = statusNumbers("Groups")
+    var index = 0
+    while index < groups.Len() {
+        match users.LookupGroupId(groups.At(index)) {
+            Ok(group): names.Append(text.Copy(group.Name))
+            Err(_): {}
+        }
+        index += 1
+    }
+    const primary = statusNumbers("Gid")
+    if primary.Len() == 0 return names
+    match users.LookupGroupId(primary.At(0)) {
+        Ok(group): names.Append(text.Copy(group.Name))
+        Err(_): {}
+    }
+    names
+}
+
+/// Tells whether this person may read the messages of the whole system.
+fn CanReadSystem() bool {
+    const names = GroupNames()
+    if names.Contains("systemd-journal") || names.Contains("adm") || names.Contains("wheel") return true
+    const ids = statusNumbers("Uid")
+    ids.Len() > 0 && ids.At(0) == "0"
+}

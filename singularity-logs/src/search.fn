@@ -1,0 +1,160 @@
+package main
+
+import logs
+import sinty
+import sit.gio as gio
+import std.text
+import texts
+
+/// The services known to the desktop search, read again after a minute.
+struct searchCache {
+    services texts.List
+    loaded i64
+}
+
+fn newSearchCache() searchCache { searchCache { services = texts.NewList() loaded = 0 } }
+
+fn isPrefix(term String) bool {
+    const word = gio.Utf8Casefold(term)
+    word == "log" || word == "logs" || word == gio.Utf8Casefold(tr("log")) || word == gio.Utf8Casefold(tr("logs"))
+}
+
+@threadlocal
+var knownServices searchCache = newSearchCache()
+
+/// Gives the services to a handler, from memory or from the journal.
+fn withServices($handler fn(texts.List) void) void {
+    const now = gio.GetMonotonicTime()
+    const fresh = knownServices.With(fn(known searchCache) Option<texts.List> capture(now) {
+        if known.loaded == 0 || now - known.loaded > 60000000 return .None
+        .Some(copyNames(known.services))
+    })
+    match fresh {
+        Some(services): {
+            handler(services)
+            return
+        }
+        None: {}
+    }
+    logs.Services(fn(services texts.List) void capture(now, $handler) {
+        knownServices.Edit(fn(&known searchCache) void capture(now, services) {
+            known.services = copyNames(services)
+            known.loaded = now
+        })
+        handler(services)
+    })
+}
+
+fn copyNames(names texts.List) texts.List {
+    var copy = texts.NewList()
+    appendNames(&copy, names)
+    copy
+}
+
+fn appendNames(&into texts.List, names texts.List) void {
+    var index = 0
+    while index < names.Len() {
+        into.Append(names.At(index))
+        index += 1
+    }
+}
+
+/// Orders the services that match: the same name first, then the ones that start with the words, then the rest.
+fn matchingServices(services texts.List, query String) texts.List {
+    var exact = texts.NewList()
+    var starting = texts.NewList()
+    var inside = texts.NewList()
+    var index = 0
+    while index < services.Len() {
+        const id = services.At(index)
+        index += 1
+        const name = gio.Utf8Casefold(logs.SourceName(id))
+        if name == query {
+            exact.Append($id)
+            continue
+        }
+        if text.StartsWith(name, query) {
+            starting.Append($id)
+            continue
+        }
+        if text.Contains(name, query) { inside.Append($id) }
+    }
+    appendNames(&exact, starting)
+    appendNames(&exact, inside)
+    exact
+}
+
+/// Joins the words after the first one, as they are compared.
+fn searchedName(terms texts.List) String {
+    var words = texts.NewList()
+    var index = 1
+    while index < terms.Len() {
+        words.Append(terms.At(index))
+        index += 1
+    }
+    gio.Utf8Casefold(gio.StrStrip(texts.Join(words, " ")))
+}
+
+fn answerResults(call sinty.SearchCall) void {
+    if call.Terms.Len() == 0 || !isPrefix(call.Terms.At(0)) || !logs.JournalAvailable() {
+        sinty.ReplySearchResults(call, texts.NewList())
+        return
+    }
+    const query = searchedName(call.Terms)
+    const kept = sinty.KeepSearchCall(call)
+    withServices(fn(services texts.List) void capture($query, $kept) {
+        sinty.ReplySearchResults(kept, if query == "" { texts.NewList() } else { matchingServices(services, query) })
+    })
+}
+
+fn answerMetas(call sinty.SearchCall) void {
+    var metas = sinty.NewSearchMetas()
+    var index = 0
+    while index < call.Ids.Len() {
+        const id = call.Ids.At(index)
+        index += 1
+        if !text.StartsWith(id, "unit:") && !text.StartsWith(id, "ident:") continue
+        const name = [gio.PrintfS(logs.SourceName(id))]
+        const unit = texts.Slice(id, 5, text.ByteLen(id))
+        const meta = sinty.SearchMeta {
+            Id = text.Copy(id)
+            Name = fill(tr("Logs of %s"), name)
+            Description = if text.StartsWith(id, "unit:") {
+                fill(tr("Service %s"), [gio.PrintfS(unit)])
+            } else {
+                tr("Program messages")
+            }
+            Icon = applicationId()
+            Score = 0.0
+        }
+        var actions = sinty.NewSearchActions()
+        actions.Add("problems", tr("Show Problems"), "dialog-warning-symbolic")
+        metas.AddWithActions(meta, &actions)
+    }
+    sinty.ReplySearchMetas(call, &metas)
+}
+
+/// Answers the desktop search: "logs" and a name find the messages of a service or a program.
+fn answerSearch(host sinty.AppHost, call sinty.SearchCall) void {
+    if call.Method == "GetInitialResultSet" || call.Method == "GetSubsearchResultSet" {
+        answerResults(call)
+        return
+    }
+    if call.Method == "GetResultMetas" {
+        answerMetas(call)
+        return
+    }
+    if call.Method != "ActivateResult" && call.Method != "ActivateAction" {
+        ensureWindow(host).Shell.Present()
+        sinty.ReplySearchDone(call)
+        return
+    }
+    showSource(host, call.Id)
+    if call.Method == "ActivateAction" && call.Action == "problems" {
+        match currentWindow() {
+            Some(window): { window.SetLevel(4) }
+            None: {}
+        }
+    }
+    sinty.ReplySearchDone(call)
+}

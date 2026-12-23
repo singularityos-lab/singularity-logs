@@ -1,0 +1,229 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.bytes
+import std.path
+import std.text
+import texts
+
+@threadlocal
+var serviceFolders texts.List = defaultServiceFolders()
+
+fn defaultServiceFolders() texts.List {
+    var folders = texts.NewList()
+    folders.Append("/usr/share/dbus-1/system-services")
+    folders.Append("/usr/local/share/dbus-1/system-services")
+    folders
+}
+
+/// Replaces the folders searched for the system log service.
+fn SetServiceFolders(folders texts.List) void {
+    serviceFolders.Edit(fn(&current texts.List) void capture(folders) { current = copyTexts(folders) })
+}
+
+/// Reads the messages dmesg prints, with their level and their time since the start.
+fn ParseKernelLog(output String) col.Vec<Entry> {
+    var entries = col.NewVec<Entry>()
+    const started = gio.GetRealTime() - gio.GetMonotonicTime()
+    const lines = texts.Split(output, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if gio.StrStrip(line) != "" { entries.Push(kernelEntry(line, started)) }
+    }
+    entries
+}
+
+fn kernelEntry(line String, started i64) Entry {
+    var entry = newEntry()
+    entry.Source = "kernel"
+    var rest = text.Copy(line)
+    if text.StartsWith(rest, "<") {
+        const level = texts.Cut(rest, ">")
+        if level.Found {
+            entry.Priority = intOf(textFrom(level.Before, 1)) & 7
+            rest = text.Copy(level.After)
+        }
+    }
+    if text.StartsWith(rest, "[") {
+        const stamp = texts.Cut(rest, "]")
+        if stamp.Found {
+            const seconds = sinty.ParseDouble(gio.StrStrip(textFrom(stamp.Before, 1)))
+            const elapsed = i64.From(seconds * 1000000.0) else { 0 }
+            entry.Time = started + elapsed
+            rest = gio.StrStrip(stamp.After)
+        }
+    }
+    entry.Message = rest
+    entry
+}
+
+/// The copy of the kernel log the system keeps for apps.
+fn KernelMirror() String { "/run/log/kernel.log" }
+
+fn KernelMirrored() bool { isReadable(KernelMirror()) }
+
+/// The system log service.
+fn KernelService() String { "dev.sinty.Logs1" }
+
+/// Tells whether the system log service is installed.
+fn CanElevateKernel() bool {
+    serviceFolders.With(fn(folders texts.List) bool {
+        var index = 0
+        while index < folders.Len() {
+            if gio.FileTest(path.Join(folders.At(index), KernelService() + ".service"), 1) return true
+            index += 1
+        }
+        false
+    })
+}
+
+fn wholeNumber(value String) Option<i64> {
+    const parsed = gio.AsciiStrtoll(value, 10)
+    if value == "" || parsed.End != text.ByteLen(value) || parsed.Errno != 0 || parsed.Value < 0 return .None
+    .Some(parsed.Value)
+}
+
+/// Writes one record of the kernel log device as dmesg does, or returns nothing when it is not one.
+fn KernelRecordLine(record String) Option<String> {
+    const parts = texts.Cut(record, ";")
+    if !parts.Found || parts.Before == "" return .None
+    const head = texts.Split(parts.Before, 44)
+    if head.Len() < 3 return .None
+    const priority = wholeNumber(head.At(0)) else { return .None }
+    const elapsed = wholeNumber(head.At(2)) else { return .None }
+    const lines = texts.Split(unescapedRecord(texts.Cut(parts.After, "\n").Before), 10)
+    var written = ""
+    var index = 0
+    while index < lines.Len() {
+        written += gio.StrdupPrintf("<%d>[%5d.%06d] %s\n", [
+            gio.PrintfD(priority),
+            gio.PrintfD(elapsed / 1000000),
+            gio.PrintfD(elapsed % 1000000),
+            gio.PrintfS(lines.At(index))
+        ])
+        index += 1
+    }
+    .Some(written)
+}
+
+fn hexValue(code u64) i32 {
+    if code >= 48 && code <= 57 return hexDigit(code, 48, 0)
+    if code >= 97 && code <= 102 return hexDigit(code, 97, 10)
+    if code >= 65 && code <= 70 return hexDigit(code, 65, 10)
+    -1
+}
+
+fn hexDigit(code u64, first u64, base i32) i32 {
+    const digit = i32.From(code - first) else { 0 }
+    base + digit
+}
+
+/// Undoes the \xNN escapes of a record; control characters other than tab and newline become spaces.
+fn unescapedRecord(body String) String {
+    const size = text.ByteLen(body)
+    const reserved = bytes.NewBuilder(size + 1) else { return "" }
+    var builder = reserved
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(body, index)
+        if code == 92 && index + 3 < size && texts.ByteAt(body, index + 1) == 120 {
+            const high = hexValue(texts.ByteAt(body, index + 2))
+            const low = hexValue(texts.ByteAt(body, index + 3))
+            if high >= 0 && low >= 0 {
+                const value = u64.From(high * 16 + low) else { 32 }
+                discard builder.WriteByte(if value == 10 || value == 9 || value >= 32 { value } else { 32 })
+                index += 4
+                continue
+            }
+        }
+        discard builder.WriteByte(code)
+        index += 1
+    }
+    const data = builder.Finish() else { return "" }
+    texts.MadeValid(data)
+}
+
+/// Reads a kernel log device, or returns nothing when it cannot be read.
+fn ReadKernelDevice(device String) Option<String> {
+    const name = texts.NewCText(device)
+    var written = ""
+    // SAFETY: the text outlives the call and the answer is released with its reader.
+    unsafe {
+        const found = recordsOf(kmsgRead(name.Pointer())) else { return .None }
+        var list = found
+        while true {
+            const record = list.Next()
+            if record == "" break
+            match KernelRecordLine(record) {
+                Some(line): { written += line }
+                None: {}
+            }
+        }
+    }
+    .Some(written)
+}
+
+/// Reads the copy of the kernel log on a worker.
+fn ReadKernelMirror($done fn(Result<col.Vec<Entry>, Failure>) void) void {
+    discard sinty.RunWithResult<Result<col.Vec<Entry>, Failure>>(
+        fn() Result<col.Vec<Entry>, Failure> { mirrorEntries() },
+        $done
+    )
+}
+
+fn mirrorEntries() Result<col.Vec<Entry>, Failure> {
+    var output = ""
+    for file in [KernelMirror() + ".1", KernelMirror()] {
+        if !isReadable(file) continue
+        const contents = readContents(file) else problem { return .Err(problem) }
+        output += contents
+    }
+    const all = ParseKernelLog(output)
+    if all.Len() <= EntryLimit() return .Ok(all)
+    var latest = col.NewVec<Entry>()
+    var index = all.Len() - EntryLimit()
+    while index < all.Len() {
+        latest.Push(col.At<Entry>(all, index))
+        index += 1
+    }
+    .Ok(latest)
+}
+
+/// Reads the kernel log through the system log service, which asks the person for authorization.
+fn ReadKernelPrivileged($done fn(Result<col.Vec<Entry>, Failure>) void) void {
+    if !CanElevateKernel() {
+        done(.Err(NewFailure(.NotFound, tr("Reading the kernel log needs the system log service"))))
+        return
+    }
+    const bus = sinty.SystemBus() else {
+        done(.Err(NewFailure(.Failed, tr("Reading the kernel log needs the system log service"))))
+        return
+    }
+    bus.CallWith(KernelService(), "/dev/sinty/Logs1", KernelService(), "ReadKernel", sinty.VariantTuple0(), 2, -1, fn(
+        reply Option<sinty.Variant>,
+        problem String
+    ) void capture($done) {
+        match reply {
+            Some(answer): done(.Ok(ParseKernelLog(answer.At(0).Text())))
+            None: done(.Err(privilegedFailure(problem)))
+        }
+    })
+}
+
+fn privilegedFailure(problem String) Failure {
+    const name = sinty.RemoteErrorName(problem) else { "" }
+    if name == "org.freedesktop.DBus.Error.AccessDenied" {
+        return NewFailure(.PermissionDenied, tr("Reading the kernel log was not authorized"))
+    }
+    NewFailure(.Failed, sinty.StripRemoteError(problem))
+}
+
+/// Reads the kernel log device of this computer, or returns nothing when apps may not read it.
+fn ReadKernelUnprivileged() Option<col.Vec<Entry>> {
+    const output = ReadKernelDevice("/dev/kmsg") else { return .None }
+    .Some(ParseKernelLog(output))
+}

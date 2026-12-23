@@ -1,0 +1,1099 @@
+package main
+
+import gvariant
+import logs
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct logsWindowState {
+    current String
+    boot i32
+    level i32
+    wasErrors bool
+    query String
+    entries col.Vec<logs.Entry>
+    shown col.Vec<logs.Entry>
+    boots col.Vec<logs.Boot>
+    sources texts.List
+    rows col.Map<sinty.SidebarRow>
+    load i32
+    loading bool
+    afterLoad Option<fn() void>
+    follower Option<logs.Follower>
+}
+
+@threadlocal
+var logsWindows col.Map<logsWindowState> = col.NewMap<logsWindowState>()
+
+fn newLogsWindowState() logsWindowState {
+    logsWindowState {
+        current = ""
+        boot = 0
+        level = 7
+        wasErrors = false
+        query = ""
+        entries = col.NewVec<logs.Entry>()
+        shown = col.NewVec<logs.Entry>()
+        boots = col.NewVec<logs.Boot>()
+        sources = texts.NewList()
+        rows = col.NewMap<sinty.SidebarRow>()
+        load = 0
+        loading = false
+        afterLoad = .None
+        follower = .None
+    }
+}
+
+/// The window: the logs of this computer at the side, the messages, and the details of the selected one.
+struct LogsWindow {
+    Shell sinty.AppWindow
+    sidebar sinty.AppSidebar
+    servicesBox sit.Box
+    store sit.ListStore
+    selection sit.SingleSelection
+    list sit.ListView
+    stack sit.Stack
+    empty sinty.StatusPage
+    search sinty.SearchBubble
+    title sit.Label
+    subtitle sit.Label
+    levelBubble sit.Button
+    bootBubble sit.Button
+    followBubble sit.Button
+    panel detailPanel
+
+    fn key(self) String { sinty.WidgetKey(self.Shell.Window) }
+
+    fn handle(self) LogsWindow {
+        LogsWindow {
+            Shell = self.Shell
+            sidebar = self.sidebar
+            servicesBox = self.servicesBox
+            store = self.store
+            selection = self.selection
+            list = self.list
+            stack = self.stack
+            empty = self.empty
+            search = self.search
+            title = self.title
+            subtitle = self.subtitle
+            levelBubble = self.levelBubble
+            bootBubble = self.bootBubble
+            followBubble = self.followBubble
+            panel = self.panel
+        }
+    }
+
+    fn change(self, apply fn(&logsWindowState) void) void {
+        const key = self.key()
+        logsWindows.Edit(fn(&windows col.Map<logsWindowState>) void capture(key, apply) {
+            discard windows.Edit(key, apply)
+        })
+    }
+
+    fn current(self) String {
+        var source = ""
+        self.change(fn(&state logsWindowState) void capture(&source) { source = text.Copy(state.current) })
+        source
+    }
+
+    fn boot(self) i32 {
+        var index = 0
+        self.change(fn(&state logsWindowState) void capture(&index) { index = state.boot + 0 })
+        index
+    }
+
+    fn level(self) i32 {
+        var level = 7
+        self.change(fn(&state logsWindowState) void capture(&level) { level = state.level + 0 })
+        level
+    }
+
+    fn query(self) String {
+        var query = ""
+        self.change(fn(&state logsWindowState) void capture(&query) { query = text.Copy(state.query) })
+        query
+    }
+
+    fn follows(self) bool {
+        var follows = false
+        self.change(fn(&state logsWindowState) void capture(&follows) {
+            follows = sinty.IsPresent(state.follower)
+        })
+        follows
+    }
+
+    /// Adds an action that shows a value in the menus.
+    fn addStateful(self, name String, kind Option<String>, initial gvariant.Variant, $run fn(sinty.Variant) void) void {
+        const group = self.Shell.ApplicationWindow() else { return }
+        const command = sit.NewSimpleActionStateful(name, kind, initial)
+        discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($run) {
+            const given = match parameter {
+                Some(value): sinty.VariantFromFoundation(value)
+                None: .Some(sinty.VariantBool(true))
+            }
+            const value = given else { return }
+            run(value)
+        })
+        group.AddAction(command)
+    }
+
+    fn setCommandState(self, name String, value gvariant.Variant) void {
+        const command = self.Shell.Command(name) else { return }
+        command.SetState(value)
+    }
+
+    fn setupActions(self) void {
+        const window = self.handle()
+        self.Shell.AddCommand("export", fn() void capture(window) { window.exportShown() })
+        self.Shell.AddCommand("close", fn() void capture(window) { window.Shell.Window.Close() })
+        self.Shell.AddCommand("copy", fn() void capture(window) { window.copySelected() })
+        self.Shell.EnableCommand("copy", false)
+        self.Shell.AddCommand("find", fn() void capture(window) { window.search.GrabFocusEntry() })
+        self.Shell.AddCommand("reload", fn() void capture(window) {
+            window.stopFollow()
+            window.load()
+        })
+        self.addStateful("source", .Some("s"), gvariant.String(""), fn(source sinty.Variant) void capture(window) {
+            window.selectSource(source.Text())
+        })
+        self.addStateful("level", .Some("i"), gvariant.Int32(7), fn(level sinty.Variant) void capture(window) {
+            window.SetLevel(level.Int32())
+        })
+        self.addStateful("follow", .None, gvariant.Bool(false), fn(value sinty.Variant) void capture(window) {
+            discard value
+            window.toggleFollow()
+        })
+        self.addStateful("toggle-sidebar", .None, gvariant.Bool(true), fn(value sinty.Variant) void capture(window) {
+            discard value
+            const visible = !window.Shell.SidebarVisible()
+            window.Shell.SetSidebarVisible(visible)
+            window.setCommandState("toggle-sidebar", gvariant.Bool(visible))
+        })
+    }
+
+    /// Shows only the messages at a level or above.
+    fn SetLevel(self, level i32) void {
+        self.change(fn(&state logsWindowState) void capture(level) { state.level = level })
+        self.applyFilter()
+    }
+
+    fn buildSidebar(self) void {
+        const journal = logs.JournalAvailable()
+        const box = self.sidebar.Content
+        box.Append(sinty.NewSidebarSectionLabel(tr("System")))
+        if journal {
+            self.addRow("journal", "view-list-symbolic", tr("All Messages"), box)
+            self.addRow("errors", "dialog-error-symbolic", tr("Problems"), box)
+        }
+        self.addRow("kernel", "system-run-symbolic", tr("Kernel"), box)
+        if journal { self.addRow("user", "avatar-default-symbolic", tr("Your Apps"), box) }
+        const sealed = logs.SealedAvailable()
+        if sealed { self.addRow("sealed", "system-reboot-symbolic", tr("Startup and Updates"), box) }
+        if logs.CrashesAvailable() { self.addRow("crashes", "dialog-warning-symbolic", tr("System Crashes"), box) }
+        self.servicesBox.SetVisible(false)
+        self.servicesBox.Append(sinty.NewSidebarSectionLabel(tr("Services")))
+        box.Append(self.servicesBox)
+        const files = logs.LogFiles()
+        if files.Len() > 0 { box.Append(sinty.NewSidebarSectionLabel(tr("Log Files"))) }
+        var index = 0
+        while index < files.Len() {
+            const file = files.At(index)
+            index += 1
+            self.addRow("file:" + file, "text-x-generic-symbolic", fileLabel(file), box)
+        }
+        self.selectSource(firstSource(journal, sealed, files))
+    }
+
+    fn addRow(self, id String, icon String, label String, box sit.Box) void {
+        const row = sinty.NewSidebarRow(icon, label)
+        const window = self.handle()
+        const source = text.Copy(id)
+        discard row.Button.OnClicked(fn() void capture(window, $source) { window.selectSource(source) })
+        self.change(fn(&state logsWindowState) void capture(id, row) {
+            state.sources.Append(text.Copy(id))
+            state.rows.Set(id, row)
+        })
+        box.Append(row.Button)
+    }
+
+    fn offers(self, id String) bool {
+        var known = false
+        self.change(fn(&state logsWindowState) void capture(id, &known) { known = state.sources.Contains(id) })
+        if known return true
+        if !isService(id) || !logs.JournalAvailable() return false
+        self.addRow(id, "application-x-executable-symbolic", logs.SourceName(id), self.servicesBox)
+        self.servicesBox.SetVisible(true)
+        true
+    }
+
+    /// Shows a source when this computer has it.
+    fn ShowSource(self, id String) void { if self.offers(id) { self.selectSource(id) } }
+
+    /// Returns what the window needs to open on another device.
+    fn SaveMigration(self) sinty.Variant {
+        var data = sinty.NewVariantBuilder("a{sv}")
+        data.AddEntry("source", sinty.VariantText(self.current()))
+        data.AddEntry("boot", sinty.VariantInt32(self.boot()))
+        data.AddEntry("level", sinty.VariantInt32(self.level()))
+        data.AddEntry("query", sinty.VariantText(self.query()))
+        data.AddEntry("follow", sinty.VariantBool(self.follows()))
+        data.End()
+    }
+
+    /// Opens what SaveMigration kept, as far as it exists here.
+    fn RestoreMigration(self, data sinty.Variant) void {
+        const boot = savedNumber(data, "boot", self.boot())
+        self.change(fn(&state logsWindowState) void capture(boot) { state.boot = boot })
+        const source = data.LookupText("source", "")
+        self.pickSource(if source != "" && self.offers(source) { source } else { self.current() })
+        const level = savedNumber(data, "level", self.level())
+        const query = data.LookupText("query", "")
+        self.change(fn(&state logsWindowState) void capture(level, query) {
+            state.level = level
+            state.query = text.Copy(query)
+        })
+        if query != "" { self.search.SetText(query) }
+        self.load()
+        if !data.LookupBool("follow", false) return
+        const window = self.handle()
+        discard self.AfterLoad(fn() void capture(window) {
+            if window.followBubble.GetVisible() { window.toggleFollow() }
+        })
+    }
+
+    /// Runs a handler when the log being read is shown; false when none is.
+    fn AfterLoad(self, $handler fn() void) bool {
+        var pending Option<fn() void> = .Some($handler)
+        var waiting = false
+        self.change(fn(&state logsWindowState) void capture(&pending, &waiting) {
+            if !state.loading return
+            waiting = true
+            const added = replace pending with .None else { return }
+            const earlier = replace state.afterLoad with .None
+            match earlier {
+                Some(first): {
+                    state.afterLoad = .Some(fn() void capture($first, $added) {
+                        first()
+                        added()
+                    })
+                }
+                None: { state.afterLoad = .Some($added) }
+            }
+        })
+        waiting
+    }
+
+    fn selectSource(self, id String) void {
+        self.pickSource(id)
+        self.load()
+    }
+
+    fn pickSource(self, id String) void {
+        self.stopFollow()
+        self.change(fn(&state logsWindowState) void capture(id) {
+            const level = if state.wasErrors { 7 } else { state.level + 0 }
+            state.level = if text.Equal(id, "errors") { 4 } else { level }
+            state.wasErrors = text.Equal(id, "errors")
+            state.current = text.Copy(id)
+            var index = 0
+            while index < state.sources.Len() {
+                const source = state.sources.At(index)
+                index += 1
+                discard state.rows.Visit(source, fn(row sinty.SidebarRow) void capture(source, id) {
+                    row.SetActive(text.Equal(source, id))
+                })
+            }
+        })
+        const journal = isJournal(id)
+        const follow = journal && self.boot() == 0
+        self.bootBubble.SetVisible(journal)
+        self.followBubble.SetVisible(follow)
+        self.setCommandState("source", gvariant.String(id))
+        self.Shell.EnableCommand("follow", follow)
+    }
+
+    fn loadBoots(self) void {
+        const window = self.handle()
+        logs.Boots(fn(boots col.Vec<logs.Boot>) void capture(window) {
+            window.change(fn(&state logsWindowState) void capture(boots) {
+                state.boots = col.CloneVec<logs.Boot>(boots)
+            })
+        })
+    }
+
+    /// Reads the current source; an answer that comes after another load is dropped.
+    fn load(self) void {
+        var ticket = 0
+        self.change(fn(&state logsWindowState) void capture(&ticket) {
+            state.load += 1
+            state.loading = true
+            ticket = state.load + 0
+        })
+        self.stack.SetVisibleChildName("loading")
+        const source = self.current()
+        self.title.SetLabel(sourceLabel(source))
+        self.subtitle.SetLabel("")
+        const window = self.handle()
+        readSource(source, self.boot(), fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void capture(window, ticket) {
+            if window.isLatest(ticket) { window.showResult(result) }
+        })
+    }
+
+    fn isLatest(self, ticket i32) bool {
+        var latest = false
+        self.change(fn(&state logsWindowState) void capture(ticket, &latest) { latest = state.load == ticket })
+        latest
+    }
+
+    fn setEntries(self, entries col.Vec<logs.Entry>) void {
+        self.change(fn(&state logsWindowState) void capture(entries) {
+            state.entries = col.CloneVec<logs.Entry>(entries)
+        })
+    }
+
+    fn showResult(self, result Result<col.Vec<logs.Entry>, logs.Failure>) void {
+        const source = self.current()
+        match result {
+            Ok(entries): {
+                self.setEntries(entries)
+                if source == "crashes" && entries.Len() == 0 {
+                    self.showEmpty("emblem-ok-symbolic", tr("No System Crashes"), tr("No crash logs."), .None)
+                } else {
+                    self.applyFilter()
+                    self.scrollToEnd()
+                }
+            }
+            Err(problem): {
+                self.setEntries(col.NewVec<logs.Entry>())
+                self.showProblem(source, problem)
+            }
+        }
+        self.finishLoad()
+    }
+
+    fn showProblem(self, source String, problem logs.Failure) void {
+        if problem.Message == lockedKernel() {
+            self.showLockedKernel()
+            return
+        }
+        if problem.Message == lockedCrashes() {
+            self.showLockedCrashes()
+            return
+        }
+        discard source
+        const window = self.handle()
+        const again = newPill(tr("Try Again"), fn() void capture(window) { window.load() })
+        self.showEmpty("dialog-warning", tr("Can't Read This Log"), problem.Message, .Some(again.AsWidget()))
+    }
+
+    fn finishLoad(self) void {
+        var waiting Option<fn() void> = .None
+        self.change(fn(&state logsWindowState) void capture(&waiting) {
+            state.loading = false
+            waiting = replace state.afterLoad with .None
+        })
+        match waiting {
+            Some(handler): { handler() }
+            None: {}
+        }
+    }
+
+    fn showEmpty(self, icon String, title String, description String, child Option<sit.WidgetRef>) void {
+        self.empty.SetIconName(icon)
+        self.empty.SetTitle(title)
+        self.empty.SetDescription(description)
+        self.empty.SetChild(child)
+        self.stack.SetVisibleChildName("empty")
+    }
+
+    fn scrollToEnd(self) void {
+        const list = self.list
+        const store = self.store
+        var frames = 0
+        discard list.AddTickCallback(fn(clock sit.FrameClock) bool capture(list, store, var frames) {
+            discard clock
+            frames += 1
+            if frames < 2 return true
+            const count = store.GetNItems()
+            if count > 0 { list.ScrollTo(count - 1, sit.ListScrollNone(), sit.NewScrollInfo()) }
+            false
+        })
+    }
+
+    fn showLockedKernel(self) void {
+        const icon = "changes-prevent-symbolic"
+        const title = tr("The Kernel Log Is Protected")
+        if !logs.CanElevateKernel() {
+            self.showEmpty(icon, title, tr("This system does not let apps read the kernel log."), .None)
+            return
+        }
+        const window = self.handle()
+        const unlock = newPill(tr("Show Kernel Log"), fn() void capture(window) { window.unlockKernel() })
+        self.showEmpty(icon, title, tr("Reading it needs an administrator password."), .Some(unlock.AsWidget()))
+    }
+
+    fn unlockKernel(self) void {
+        const window = self.handle()
+        logs.ReadKernelPrivileged(fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void capture(window) {
+            if !window.Shell.Window.IsAlive() return
+            match result {
+                Ok(entries): {
+                    window.setEntries(entries)
+                    window.applyFilter()
+                }
+                Err(problem): { window.empty.SetDescription(problem.Message) }
+            }
+        })
+    }
+
+    fn showLockedCrashes(self) void {
+        const window = self.handle()
+        const unlock = newPill(tr("Unlock"), fn() void {})
+        discard unlock.OnClicked(fn() void capture(window, unlock) {
+            unlock.SetSensitive(false)
+            logs.UnlockCrashes(fn(result Result<bool, logs.Failure>) void capture(window, unlock) {
+                if !window.Shell.Window.IsAlive() return
+                if unlock.IsAlive() { unlock.SetSensitive(true) }
+                match result {
+                    Ok(allowed): {
+                        if allowed {
+                            window.load()
+                        } else {
+                            window.empty.SetDescription(tr("The password was not confirmed."))
+                        }
+                    }
+                    Err(problem): { window.empty.SetDescription(problem.Message) }
+                }
+            })
+        })
+        self.showEmpty(
+            "changes-prevent-symbolic",
+            tr("Confirm It Is You"),
+            tr("Crash dumps and the startup log may contain private data."),
+            .Some(unlock.AsWidget())
+        )
+    }
+
+    fn showNothingLogged(self) void {
+        match self.stack.GetChildByName("none") {
+            Some(old): { self.stack.Remove(old) }
+            None: {}
+        }
+        const filtered = self.level() < 7
+        const title = if filtered { tr("No Problems") } else { tr("No Messages") }
+        const detail = if filtered { tr("Nothing at this level was logged.") } else { tr("This log is empty.") }
+        const page = sinty.NewWelcomePage(applicationId(), title, detail)
+        page.SetSection(true)
+        const window = self.handle()
+        const source = self.current()
+        const everything = if filtered { source == "errors" } else { source != "journal" }
+        if everything {
+            page.AddAction(
+                "text-x-generic",
+                tr("All Messages"),
+                tr("Every message the system and your apps logged"),
+                fn() void capture(window) { window.selectSource("journal") }
+            )
+        }
+        if filtered && !everything {
+            page.AddAction(
+                "text-x-generic",
+                tr("Show All Levels"),
+                tr("Include information and debug messages"),
+                fn() void capture(window) { window.SetLevel(7) }
+            )
+        }
+        page.AddAction("emblem-synchronizing", tr("Reload"), tr("Read this log again"), fn() void capture(window) {
+            window.load()
+        })
+        discard self.stack.AddNamed(page.Root, "none")
+        self.stack.SetVisibleChildName("none")
+    }
+
+    fn applyFilter(self) void {
+        const level = self.level()
+        self.setCommandState("level", gvariant.Int32(level))
+        const query = gio.Utf8Casefold(gio.StrStrip(self.query()))
+        self.selection.SetSelected(sit.InvalidListPosition())
+        self.store.RemoveAll()
+        var errors = 0
+        var warnings = 0
+        var count = 0
+        const store = self.store
+        self.change(fn(&state logsWindowState) void capture(level, query, &errors, &warnings, &count) {
+            var shown = col.NewVec<logs.Entry>()
+            state.entries.Each(fn(_ i32, entry logs.Entry) void capture(level, query, &errors, &warnings, &shown) {
+                if entry.Priority <= 3 { errors += 1 }
+                if entry.Priority == 4 { warnings += 1 }
+                if matchesFilter(entry, level, query) { shown.Push(entry.Clone()) }
+            })
+            count = shown.Len()
+            state.shown = shown
+        })
+        appendNumbers(store, count)
+        self.subtitle.SetLabel(self.countsLabel(count, errors, warnings))
+        if count > 0 {
+            self.stack.SetVisibleChildName("list")
+            return
+        }
+        if query == "" {
+            self.showNothingLogged()
+            return
+        }
+        const search = self.search
+        const clear = newPill(tr("Clear Search"), fn() void capture(search) { search.Clear() })
+        self.showEmpty("system-search", tr("No Messages"), tr("Nothing matches your search."), .Some(clear.AsWidget()))
+    }
+
+    fn countsLabel(self, count i32, errors i32, warnings i32) String {
+        var counts = counted("%d message", "%d messages", count)
+        if errors > 0 { counts += " · " + counted("%d error", "%d errors", errors) }
+        if warnings > 0 { counts += " · " + counted("%d warning", "%d warnings", warnings) }
+        if isJournal(self.current()) && self.boot() != 0 { counts += " · " + self.bootLabel(self.boot()) }
+        counts
+    }
+
+    fn bubbleMenu(self, bubble sit.Widget) sinty.ContextMenu {
+        const menu = sinty.NewContextMenu(self.stack)
+        match bubble.AsWidget().ComputeBounds(self.stack) {
+            Some(bounds): {
+                menu.Popover.SetPointingTo(.Some(sit.Rectangle {
+                    X = sinty.TruncateToInt(bounds.X)
+                    Y = sinty.TruncateToInt(bounds.Y)
+                    Width = sinty.TruncateToInt(bounds.Width)
+                    Height = sinty.TruncateToInt(bounds.Height)
+                }))
+            }
+            None: {}
+        }
+        menu.Popover.SetPosition(.Bottom)
+        menu
+    }
+
+    fn showLevelMenu(self) void {
+        const menu = self.bubbleMenu(self.levelBubble)
+        self.addLevel(menu, tr("Everything"), 7)
+        self.addLevel(menu, tr("Notices and Above"), 5)
+        self.addLevel(menu, tr("Warnings and Errors"), 4)
+        self.addLevel(menu, tr("Errors Only"), 3)
+        menu.Popup()
+    }
+
+    fn addLevel(self, menu sinty.ContextMenu, label String, level i32) void {
+        const window = self.handle()
+        menu.AddItem(label, chosenIcon(level == self.level()), fn() void capture(window, level) {
+            window.SetLevel(level)
+        })
+    }
+
+    fn boots(self) col.Vec<logs.Boot> {
+        var boots = col.NewVec<logs.Boot>()
+        self.change(fn(&state logsWindowState) void capture(&boots) {
+            boots = col.CloneVec<logs.Boot>(state.boots)
+        })
+        boots
+    }
+
+    fn bootLabel(self, wanted i32) String {
+        if wanted == 0 return tr("Current Session")
+        const boots = self.boots()
+        var index = 0
+        while index < boots.Len() {
+            const boot = col.At<logs.Boot>(boots, index)
+            index += 1
+            if boot.Index != wanted continue
+            const start = gio.NewDateTimeFromUnixLocal(boot.First / 1000000) else { continue }
+            const written = start.Format("%-d %b %H:%M") else { "" }
+            return fill(tr("Started %s"), [gio.PrintfS(written)])
+        }
+        tr("Earlier Session")
+    }
+
+    fn showBootMenu(self) void {
+        const menu = self.bubbleMenu(self.bootBubble)
+        const boots = self.boots()
+        const window = self.handle()
+        var index = 0
+        while index < boots.Len() && index < 10 {
+            const boot = col.At<logs.Boot>(boots, index).Index
+            index += 1
+            menu.AddItem(self.bootLabel(boot), chosenIcon(boot == self.boot()), fn() void capture(window, boot) {
+                window.change(fn(&state logsWindowState) void capture(boot) { state.boot = boot })
+                window.selectSource(window.current())
+            })
+        }
+        if index == 0 { menu.AddItem(tr("Current Session"), chosenIcon(true), fn() void {}) }
+        menu.Popup()
+    }
+
+    fn toggleFollow(self) void {
+        if self.follows() {
+            self.stopFollow()
+            return
+        }
+        const source = self.current()
+        const window = self.handle()
+        const started = logs.StartFollower(logs.MatchArguments(source), source == "kernel", source == "user", fn(
+            entry logs.Entry
+        ) void capture(window) { window.addFollowed(entry) })
+        const follower = started else { return }
+        var pending Option<logs.Follower> = .Some($follower)
+        self.change(fn(&state logsWindowState) void capture(&pending) {
+            state.follower = replace pending with .None
+        })
+        self.setCommandState("follow", gvariant.Bool(true))
+        self.followBubble.SetIconName("media-playback-pause-symbolic")
+        self.followBubble.SetTooltipText(tr("Stop Following"))
+        self.followBubble.AddCssClass("suggested-action")
+    }
+
+    fn addFollowed(self, entry logs.Entry) void {
+        const query = gio.Utf8Casefold(gio.StrStrip(self.query()))
+        const matches = matchesFilter(entry, self.level(), query)
+        var position = 0
+        self.change(fn(&state logsWindowState) void capture(entry, matches, &position) {
+            state.entries.Push(entry.Clone())
+            position = state.shown.Len()
+            if matches { state.shown.Push(entry.Clone()) }
+        })
+        if !matches return
+        self.store.Append(.Number(i64.From(position)))
+        if self.stack.GetVisibleChildName() != "list" { self.stack.SetVisibleChildName("list") }
+        if self.selection.GetSelected() == sit.InvalidListPosition() { self.scrollToEnd() }
+    }
+
+    fn stopFollow(self) void {
+        var held Option<logs.Follower> = .None
+        self.change(fn(&state logsWindowState) void capture(&held) { held = replace state.follower with .None })
+        match held {
+            Some(follower): { follower.Stop() }
+            None: {}
+        }
+        if !self.followBubble.IsAlive() return
+        self.setCommandState("follow", gvariant.Bool(false))
+        self.followBubble.SetIconName("media-playback-start-symbolic")
+        self.followBubble.SetTooltipText(tr("Follow New Messages"))
+        self.followBubble.RemoveCssClass("suggested-action")
+    }
+
+    fn selectedEntry(self) Option<logs.Entry> {
+        const item = self.selection.GetSelectedItem() else { return .None }
+        shownEntry(self.key(), item)
+    }
+
+    fn selectionChanged(self) void {
+        const entry = self.selectedEntry() else {
+            self.Shell.EnableCommand("copy", false)
+            self.panel.Revealer.SetRevealChild(false)
+            return
+        }
+        self.Shell.EnableCommand("copy", true)
+        self.panel.Show(entry)
+    }
+
+    fn copySelected(self) void {
+        const entry = self.selectedEntry() else { return }
+        self.Shell.Window.GetClipboard().SetText(entry.Message)
+    }
+
+    fn clearSelection(self) void { self.selection.SetSelected(sit.InvalidListPosition()) }
+
+    fn exportShown(self) void {
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tr("Export Log"))
+        const safe = texts.Replace(sourceLabel(self.current()), "/", "-")
+        var stamp = ""
+        match gio.NewDateTimeNowLocal() {
+            Some(now): {
+                const written = now.Format("%Y-%m-%d %H%M") else { "" }
+                stamp = written
+            }
+            None: {}
+        }
+        dialog.SetInitialName(safe + " " + stamp + ".txt")
+        const window = self.handle()
+        dialog.SaveAsync(.Some(self.Shell.Window), .None, fn(
+            asked sit.FileDialog,
+            $result sit.FileDialogResult
+        ) void capture(window) {
+            const chosen = asked.SaveFinish($result) else { return }
+            var file = text.Copy(chosen)
+            if text.StartsWith(chosen, "file:") { file = sinty.PathFromUri(chosen) }
+            const contents = window.exportText()
+            discard sinty.RunWithResult<bool>(
+                fn() bool capture($file, $contents) { sinty.WriteTextFile(file, contents) },
+                fn(written bool) void { discard written }
+            )
+        })
+    }
+
+    fn exportText(self) String {
+        var contents = ""
+        self.change(fn(&state logsWindowState) void capture(&contents) {
+            var lines = texts.NewList()
+            state.shown.Each(fn(_ i32, entry logs.Entry) void capture(&lines) {
+                lines.Append(gio.StrdupPrintf("%s  %-8s %s: %s\n", [
+                    gio.PrintfS(entry.FormatTime("%Y-%m-%d %H:%M:%S")),
+                    gio.PrintfS(entry.LevelLabel()),
+                    gio.PrintfS(entry.Source),
+                    gio.PrintfS(entry.Message)
+                ]))
+            })
+            contents = texts.Join(lines, "")
+        })
+        contents
+    }
+
+    fn keyPressed(self, keyval u32, state u32) bool {
+        if keyval == 65307 && self.panel.Revealer.GetRevealChild() {
+            self.clearSelection()
+            return true
+        }
+        if (state & 4) != 0 && (keyval == 102 || keyval == 70) {
+            self.search.GrabFocusEntry()
+            return true
+        }
+        false
+    }
+}
+
+fn savedNumber(data sinty.Variant, name String, fallback i32) i32 {
+    const saved = data.Lookup(name) else { return fallback }
+    if saved.Is("i") { saved.Int32() } else { fallback }
+}
+
+fn chosenIcon(chosen bool) String { if chosen { "object-select-symbolic" } else { "" } }
+
+fn appendNumbers(store sit.ListStore, count i32) void {
+    var index = 0
+    while index < count {
+        store.Append(.Number(i64.From(index)))
+        index += 1
+    }
+}
+
+/// Finds the message a list item stands for.
+fn shownEntry(key String, item sit.ModelItem) Option<logs.Entry> {
+    const position = match item {
+        Number(value): value
+        _: { return .None }
+    }
+    const index = i32.From(position) else { return .None }
+    logsWindows.With(fn(windows col.Map<logsWindowState>) Option<logs.Entry> capture(key, index) {
+        var found Option<logs.Entry> = .None
+        discard windows.Visit(key, fn(state logsWindowState) void capture(index, &found) {
+            if index >= 0 && index < state.shown.Len() { found = .Some(col.At<logs.Entry>(state.shown, index)) }
+        })
+        found
+    })
+}
+
+fn matchesFilter(entry logs.Entry, level i32, query String) bool {
+    if entry.Priority > level return false
+    if query == "" return true
+    text.Contains(gio.Utf8Casefold(entry.Message), query) || text.Contains(gio.Utf8Casefold(entry.Source), query)
+}
+
+fn isService(id String) bool { text.StartsWith(id, "unit:") || text.StartsWith(id, "ident:") }
+
+fn isJournal(id String) bool {
+    if id == "journal" || id == "errors" || id == "user" || isService(id) return true
+    id == "kernel" && logs.JournalAvailable()
+}
+
+fn fileLabel(file String) String {
+    if text.StartsWith(file, "/var/log/") return texts.Slice(file, 9, text.ByteLen(file))
+    gio.PathBasename(file)
+}
+
+fn firstSource(journal bool, sealed bool, files texts.List) String {
+    if journal return "journal"
+    if sealed return "sealed"
+    if files.Len() > 0 return "file:" + files.At(0)
+    "kernel"
+}
+
+fn sourceLabel(source String) String {
+    if text.StartsWith(source, "file:") return texts.Slice(source, 5, text.ByteLen(source))
+    if isService(source) return logs.SourceName(source)
+    if source == "journal" return tr("All Messages")
+    if source == "errors" return tr("Problems")
+    if source == "kernel" return tr("Kernel")
+    if source == "crashes" return tr("System Crashes")
+    if source == "sealed" return tr("Startup and Updates")
+    if source == "user" return tr("Your Apps")
+    ""
+}
+
+fn lockedKernel() String { "kernel-locked" }
+
+fn lockedCrashes() String { "crashes-locked" }
+
+/// Reads a source; a locked one answers with lockedKernel or lockedCrashes.
+fn readSource(source String, boot i32, $done fn(Result<col.Vec<logs.Entry>, logs.Failure>) void) void {
+    if text.StartsWith(source, "file:") {
+        logs.ReadLogFile(texts.Slice(source, 5, text.ByteLen(source)), $done)
+        return
+    }
+    if (source == "sealed" || source == "crashes") && logs.CrashLockRequired() {
+        done(.Err(logs.NewFailure(.PermissionDenied, lockedCrashes())))
+        return
+    }
+    if source == "sealed" {
+        logs.ReadSealed($done)
+        return
+    }
+    if source == "crashes" {
+        logs.ReadCrashes($done)
+        return
+    }
+    if source == "kernel" && !logs.JournalAvailable() {
+        if logs.KernelMirrored() {
+            logs.ReadKernelMirror($done)
+            return
+        }
+        match logs.ReadKernelUnprivileged() {
+            Some(entries): done(.Ok(col.CloneVec<logs.Entry>(entries)))
+            None: done(.Err(logs.NewFailure(.PermissionDenied, lockedKernel())))
+        }
+        return
+    }
+    const level = if source == "errors" { 4 } else { 7 }
+    logs.ReadJournal(boot, source == "kernel", source == "user", level, logs.MatchArguments(source), $done)
+}
+
+fn newPill(label String, $handler fn() void) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("suggested-action")
+    button.AddCssClass("pill")
+    button.SetHalign(.Center)
+    discard button.OnClicked($handler)
+    button
+}
+
+fn setLevelClass(widget sit.Widget, entry logs.Entry) void {
+    const shown = widget.AsWidget()
+    for name in ["logs-error", "logs-warning", "logs-notice", "logs-info"] { shown.RemoveCssClass(name) }
+    shown.AddCssClass(entry.LevelClass())
+}
+
+fn setupRow(item sit.ListItem) void {
+    const row = sit.NewBox(.Horizontal, 12)
+    row.AddCssClass("logs-row")
+    const dot = sit.NewBox(.Horizontal, 0)
+    dot.AddCssClass("logs-dot")
+    dot.SetValign(.Center)
+    row.Append(dot)
+    const time = sit.NewLabel("")
+    time.AddCssClass("logs-time")
+    time.AddCssClass("dim-label")
+    time.SetXalign(0.0)
+    time.SetWidthChars(15)
+    row.Append(time)
+    const source = sit.NewLabel("")
+    source.AddCssClass("logs-source")
+    source.SetXalign(0.0)
+    source.SetWidthChars(16)
+    source.SetMaxWidthChars(16)
+    source.SetEllipsize(.End)
+    row.Append(source)
+    const message = sit.NewLabel("")
+    message.SetXalign(0.0)
+    message.SetHexpand(true)
+    message.SetEllipsize(.End)
+    message.SetSingleLineMode(true)
+    row.Append(message)
+    item.SetChild(row)
+}
+
+fn nextLabel(widget sit.Widget) Option<sit.Label> {
+    const next = widget.AsWidget().GetNextSibling() else { return .None }
+    next.AsLabel()
+}
+
+/// Cuts a long text after a number of characters.
+fn shortened(value String, limit i64) String {
+    const size = i64.From(text.ByteLen(value)) else { return text.Copy(value) }
+    if size <= limit return text.Copy(value)
+    const end = u64.From(gio.Utf8OffsetToPointer(value, limit)) else { return text.Copy(value) }
+    if end >= text.ByteLen(value) return text.Copy(value)
+    texts.Slice(value, 0, end)
+}
+
+fn bindRow(key String, item sit.ListItem) void {
+    const value = item.GetItem() else { return }
+    const entry = shownEntry(key, value) else { return }
+    const row = item.GetChild() else { return }
+    const dot = row.GetFirstChild() else { return }
+    setLevelClass(dot, entry)
+    dot.SetTooltipText(entry.LevelLabel())
+    const time = nextLabel(dot) else { return }
+    time.SetLabel(entry.FormatTime("%d %b %H:%M:%S"))
+    const source = nextLabel(time) else { return }
+    source.SetLabel(entry.Source)
+    const message = nextLabel(source) else { return }
+    message.SetLabel(shortened(gio.StrStrip(texts.Replace(entry.Message, "\n", " ")), 400))
+    message.RemoveCssClass("logs-message-strong")
+    if entry.Priority <= 3 { message.AddCssClass("logs-message-strong") }
+}
+
+/// Creates the window and starts reading its first log.
+fn newLogsWindow(host sinty.AppHost) LogsWindow {
+    const shell = host.NewWindow(tr("Logs"), 1180, 760)
+    const key = sinty.WidgetKey(shell.Window)
+    logsWindows.Edit(fn(&windows col.Map<logsWindowState>) void capture(key) { windows.Set(key, newLogsWindowState()) })
+    const sidebar = sinty.NewAppSidebar(230)
+    shell.SetSidebar(sidebar.Root)
+    shell.SetSidebarVisible(true)
+
+    const search = shell.AddBubbleSearch(tr("Search Logs"), windowText(key, searchLogs))
+    search.Entry().SetInputHints(sit.InputHintsNoSpellcheck())
+    const level = shell.AddBubbleIcon("logs-filter-symbolic", tr("Show"), windowCall(key, openLevelMenu))
+    const boot = shell.AddBubbleIcon("system-reboot-symbolic", tr("Start of the Computer"), windowCall(key, openBootMenu))
+    const follow = shell.AddBubbleIcon(
+        "media-playback-start-symbolic",
+        tr("Follow New Messages"),
+        windowCall(key, switchFollow)
+    )
+    discard shell.AddBubbleIcon("document-save-symbolic", tr("Export"), windowCall(key, exportLog))
+
+    const content = sit.NewBox(.Horizontal, 0)
+    const main = sit.NewBox(.Vertical, 0)
+    main.SetHexpand(true)
+    const header = sit.NewBox(.Vertical, 2)
+    header.SetMarginStart(24)
+    header.SetMarginEnd(24)
+    header.SetMarginBottom(8)
+    header.SetMarginTop(16)
+    sinty.ApplyViewEdge(header)
+    const title = sit.NewLabel("")
+    title.SetXalign(0.0)
+    title.AddCssClass("title-2")
+    const subtitle = sit.NewLabel("")
+    subtitle.SetXalign(0.0)
+    subtitle.AddCssClass("dim-label")
+    header.Append(title)
+    header.Append(subtitle)
+    main.Append(header)
+
+    const store = sit.NewListStore()
+    const selection = sit.NewSingleSelection(store)
+    selection.SetAutoselect(false)
+    selection.SetCanUnselect(true)
+    selection.SetSelected(sit.InvalidListPosition())
+    const factory = sit.NewSignalListItemFactory()
+    discard factory.OnSetup(setupRow)
+    const bound = key + ""
+    discard factory.OnBind(fn(item sit.ListItem) void capture($bound) { bindRow(bound, item) })
+    const list = sit.NewListView(.Some(selection.AsSelectionModel()), .Some(factory.AsListItemFactory()))
+    list.AddCssClass("logs-list")
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(list)
+
+    const empty = sinty.NewStatusPage(applicationId(), "", "")
+    const loading = sinty.NewStatusPage("content-loading-symbolic", tr("Reading Logs"), "")
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    discard stack.AddNamed(scroll, "list")
+    discard stack.AddNamed(empty.Root, "empty")
+    discard stack.AddNamed(loading.Root, "loading")
+    main.Append(stack)
+    content.Append(main)
+
+    const panel = newDetailPanel(windowCall(key, copyMessage), windowCall(key, closeDetails))
+    content.Append(panel.Revealer)
+    shell.SetContent(content)
+
+    const window = LogsWindow {
+        Shell = shell
+        sidebar = sidebar
+        servicesBox = sit.NewBox(.Vertical, 0)
+        store = store
+        selection = selection
+        list = list
+        stack = stack
+        empty = empty
+        search = search
+        title = title
+        subtitle = subtitle
+        levelBubble = level
+        bootBubble = boot
+        followBubble = follow
+        panel = panel
+    }
+    openWindows.Edit(fn(&windows col.Map<LogsWindow>) void capture(key, window) { windows.Set(key, window) })
+    discard selection.OnSelectedNotify(fn() void capture(window) { window.selectionChanged() })
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(keyval u32, keycode u32, state u32) bool capture(window) {
+        discard keycode
+        window.keyPressed(keyval, state)
+    })
+    shell.Window.AddController(keys)
+    window.setupActions()
+    window.buildSidebar()
+    window.loadBoots()
+    discard shell.Window.OnDestroy(fn() void capture($key, window) {
+        window.stopFollow()
+        forgetLogsWindow(key)
+    })
+    window
+}
+
+@threadlocal
+var openWindows col.Map<LogsWindow> = col.NewMap<LogsWindow>()
+
+fn openWindow(key String) Option<LogsWindow> {
+    openWindows.With(fn(windows col.Map<LogsWindow>) Option<LogsWindow> capture(key) {
+        var found Option<LogsWindow> = .None
+        discard windows.Visit(key, fn(window LogsWindow) void capture(&found) { found = .Some(window) })
+        found
+    })
+}
+
+fn windowCall(key String, $run fn(LogsWindow) void) fn() void {
+    const name = text.Copy(key)
+    fn() void capture($name, $run) {
+        const window = openWindow(name) else { return }
+        run(window)
+    }
+}
+
+fn windowText(key String, $run fn(LogsWindow, String) void) fn(String) void {
+    const name = text.Copy(key)
+    fn(value String) void capture($name, $run) {
+        const window = openWindow(name) else { return }
+        run(window, value)
+    }
+}
+
+fn searchLogs(window LogsWindow, query String) void {
+    window.change(fn(&state logsWindowState) void capture(query) { state.query = text.Copy(query) })
+    window.applyFilter()
+}
+
+fn openLevelMenu(window LogsWindow) void { window.showLevelMenu() }
+
+fn openBootMenu(window LogsWindow) void { window.showBootMenu() }
+
+fn switchFollow(window LogsWindow) void { window.toggleFollow() }
+
+fn exportLog(window LogsWindow) void { window.exportShown() }
+
+fn copyMessage(window LogsWindow) void { window.copySelected() }
+
+fn closeDetails(window LogsWindow) void { window.clearSelection() }
+
+fn forgetLogsWindow(key String) void {
+    openWindows.Edit(fn(&windows col.Map<LogsWindow>) void capture(key) { discard windows.Remove(key) })
+    const gone = logsWindows.Edit(fn(&windows col.Map<logsWindowState>) Option<logsWindowState> capture(key) {
+        windows.Remove(key)
+    })
+    discard gone
+}

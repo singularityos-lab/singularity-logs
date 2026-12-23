@@ -1,0 +1,156 @@
+package logs
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.path
+import std.text
+import texts
+
+fn entryAt(entries col.Vec<Entry>, index i32) Entry { col.At<Entry>(entries, index) }
+
+fn hasField(entry Entry, name String, value String) bool {
+    const found = entry.Field(name) else { return false }
+    text.Equal(found, value)
+}
+
+fn scratch(name String) String {
+    const folder = path.Join(gio.GetTmpDir(), "logs-test-" + gio.StrdupPrintf("%d", [gio.PrintfD(i64.From(sinty.ProcessId()))]))
+    discard gio.MkdirWithParents(folder, 448)
+    path.Join(folder, name)
+}
+
+test "a journal line in JSON" {
+    const found = ParseJournalJson("{\"MESSAGE\":\"Started foo\",\"PRIORITY\":\"3\",\"__REALTIME_TIMESTAMP\":\"1790417999523930\",\"SYSLOG_IDENTIFIER\":\"systemd\",\"_PID\":\"1\"}")
+    const entry = found else { panic("no entry") }
+    expect(entry.Message == "Started foo" && entry.Priority == 3 && entry.Source == "systemd")
+    expect(entry.Time == 1790417999523930 && hasField(entry, "_PID", "1"))
+    const kernel = ParseJournalJson("{\"MESSAGE\":\"usb 1-1: new device\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_IDENTIFIER\":\"kernel\"}") else {
+        panic("no entry")
+    }
+    expect(kernel.Source == "kernel" && kernel.Priority == 6)
+    const bytes = ParseJournalJson("{\"MESSAGE\":[104,105],\"PRIORITY\":\"4\"}") else { panic("no entry") }
+    expect(bytes.Message == "hi" && bytes.Priority == 4)
+    match ParseJournalJson("not json") {
+        Some(_): panic("not an entry")
+        None: {}
+    }
+    match ParseJournalJson("") {
+        Some(_): panic("not an entry")
+        None: {}
+    }
+}
+
+test "lines of text logs" {
+    const reader = NewLineReader()
+    const iso = reader.Read("2026-09-26T10:00:05.123+02:00 host sshd[1]: error: connection reset", "auth.log")
+    expect(iso.Time > 0 && text.StartsWith(iso.Message, "host sshd") && iso.Priority == 3)
+    const plain = reader.Read("Sep  2 08:01:02 host cron[5]: job started", "syslog")
+    expect(plain.Time > 0 && plain.Message == "host cron[5]: job started" && plain.Priority == 6)
+    const bare = reader.Read("just a line with a warning", "x.log")
+    expect(bare.Time == 0 && bare.Priority == 4)
+}
+
+test "lines of the kernel log" {
+    const list = ParseKernelLog("<3>[    1.250000] nvme: failed\n<6>[   12.000000] usb 1-1: ok\n\n")
+    expect(list.Len() == 2)
+    const first = entryAt(list, 0)
+    expect(first.Priority == 3 && first.Message == "nvme: failed" && first.Time > 0)
+    expect(entryAt(list, 1).Time - first.Time == 10750000)
+}
+
+test "fields of a journal entry" {
+    var fields = texts.NewList()
+    for field in ["MESSAGE=hello=world", "PRIORITY=2", "_SYSTEMD_UNIT=x.service", "bogus", "=x"] { fields.Append(field) }
+    const entry = ParseFields(fields, 123)
+    expect(entry.Message == "hello=world" && entry.Priority == 2 && entry.Source == "x.service" && entry.Time == 123)
+    match entry.Field("bogus") {
+        Some(_): panic("a field without a value")
+        None: {}
+    }
+    var kernel = texts.NewList()
+    for field in ["MESSAGE=m", "_TRANSPORT=kernel", "SYSLOG_IDENTIFIER=kernel"] { kernel.Append(field) }
+    const kernelEntry = ParseFields(kernel, 0)
+    expect(kernelEntry.Source == "kernel" && kernelEntry.Time == 0)
+}
+
+test "matches of the sources" {
+    const unit = MatchArguments("unit:sshd.service")
+    expect(unit.Len() == 1 && unit.At(0) == "_SYSTEMD_UNIT=sshd.service")
+    const program = MatchArguments("ident:cron")
+    expect(program.Len() == 1 && program.At(0) == "SYSLOG_IDENTIFIER=cron")
+    expect(MatchArguments("journal").Len() == 0)
+    const all = QueryMatches(program, true, 2, "abc")
+    expect(texts.Join(all, " ") == "SYSLOG_IDENTIFIER=cron _TRANSPORT=kernel PRIORITY=0 PRIORITY=1 PRIORITY=2 _BOOT_ID=abc")
+    expect(QueryMatches(texts.NewList(), false, 7, "").Len() == 0)
+    const id = CurrentBootId()
+    expect(id == "" || (text.ByteLen(id) == 32 && !text.Contains(id, "-")))
+}
+
+fn recordLine(record String) String {
+    const line = KernelRecordLine(record) else { return "none" }
+    line
+}
+
+test "records of the kernel device" {
+    expect(recordLine("6,1042,5123456,-;usb 1-2: new\\x0atwo\n SUBSYSTEM=usb\n") == "<6>[    5.123456] usb 1-2: new\n<6>[    5.123456] two\n")
+    expect(recordLine("30,7,42,c;tab\\x09bell\\x07end") == "<30>[    0.000042] tab\tbell end\n")
+    expect(recordLine("no separator") == "none")
+    expect(recordLine("x,1,2;m") == "none")
+    expect(recordLine("6,1;m") == "none")
+    const list = ParseKernelLog(recordLine("3,1,2000000,-;boom"))
+    expect(list.Len() == 1 && entryAt(list, 0).Priority == 3 && entryAt(list, 0).Message == "boom")
+    match ReadKernelDevice(scratch("none")) {
+        Some(_): panic("there is no such device")
+        None: {}
+    }
+    const fake = scratch("kmsg")
+    expect(sinty.WriteTextFile(fake, "4,9,1000000,-;disk warm"))
+    const contents = ReadKernelDevice(fake) else { "" }
+    expect(contents == "<4>[    1.000000] disk warm\n")
+}
+
+test "the groups of the person" {
+    expect(GroupNames().Len() > 0)
+}
+
+test "the kernel log service is found by its file" {
+    const file = scratch("dev.sinty.Logs1.service")
+    var folders = texts.NewList()
+    folders.Append(path.Parent(file))
+    SetServiceFolders(folders)
+    expect(!CanElevateKernel())
+    expect(sinty.WriteTextFile(file, "[D-BUS Service]\nName=dev.sinty.Logs1\n"))
+    expect(CanElevateKernel())
+    discard gio.Remove(file)
+}
+
+test "the sealed log, where the system reads it" {
+    const folder = gio.Getenv("SEALED_DATA")
+    if folder != "" && SealedAvailable() { checkSealed(folder) }
+    match CollectSealed(path.Join(folder, "missing.key"), "", "", "") {
+        Ok(_): panic("there is no such key")
+        Err(_): {}
+    }
+}
+
+fn checkSealed(folder String) void {
+    const key = path.Join(folder, "reader.key")
+    const cold = path.Join(folder, "cold")
+    const list = CollectSealed(key, path.Join(folder, "ring"), cold, "/nonexistent") else { panic("cannot read") }
+    expect(list.Len() == 24)
+    const first = entryAt(list, 0)
+    expect(first.Source == "loader" && first.Message == "boot-start" && first.Priority == 6)
+    expect(hasField(first, "BOOT", "1") && first.Time == 1762700001000000)
+    expect(entryAt(list, 1).Message == "panic 1 99" && entryAt(list, 1).Priority == 2)
+    expect(entryAt(list, 2).Message == "blob\nline one\nline two")
+    expect(hasField(entryAt(list, 23), "BOOT", "3"))
+    const damaged = CollectSealed(key, path.Join(folder, "ring-tampered"), cold, "/nonexistent") else { panic("cannot read") }
+    var chain = false
+    var unopened = false
+    damaged.Each(fn(_ i32, entry Entry) void capture(&chain, &unopened) {
+        if entry.Message == "chain: seq 5: previous hash mismatch" { chain = true }
+        if entry.Message == "seq 4: block does not open with this key" { unopened = true }
+    })
+    expect(chain && unopened)
+}
