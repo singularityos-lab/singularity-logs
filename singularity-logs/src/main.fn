@@ -15,7 +15,7 @@ fn main(args [String]) i32 {
     var options = sinty.NewAppOptions(domainName())
     options.Add("problems", "", tr("Show the problems of the current session"), "")
     options.Add("service", "", tr("Show the messages of a service"), tr("SERVICE"))
-    match options.Settle(args) {
+    match options.SettleWithoutFiles(args) {
         Some(status): { return status }
         None: {}
     }
