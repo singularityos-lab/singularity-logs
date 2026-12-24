@@ -59,8 +59,7 @@ struct LogsWindow {
     stack sit.Stack
     empty sinty.StatusPage
     search sinty.SearchBubble
-    title sit.Label
-    subtitle sit.Label
+    heading sinty.ViewHeading
     levelBubble sit.Button
     bootBubble sit.Button
     followBubble sit.Button
@@ -79,8 +78,7 @@ struct LogsWindow {
             stack = self.stack
             empty = self.empty
             search = self.search
-            title = self.title
-            subtitle = self.subtitle
+            heading = self.heading
             levelBubble = self.levelBubble
             bootBubble = self.bootBubble
             followBubble = self.followBubble
@@ -336,8 +334,8 @@ struct LogsWindow {
         })
         self.stack.SetVisibleChildName("loading")
         const source = self.current()
-        self.title.SetLabel(sourceLabel(source))
-        self.subtitle.SetLabel("")
+        self.heading.Show(sourceLabel(source), true)
+        self.heading.Subtitle.SetLabel("")
         const window = self.handle()
         readSource(source, self.boot(), fn(result Result<col.Vec<logs.Entry>, logs.Failure>) void capture(window, ticket) {
             if window.isLatest(ticket) { window.showResult(result) }
@@ -539,7 +537,7 @@ struct LogsWindow {
             state.shown = shown
         })
         appendNumbers(store, count)
-        self.subtitle.SetLabel(self.countsLabel(count, errors, warnings))
+        self.heading.Subtitle.SetLabel(self.countsLabel(count, errors, warnings))
         if count > 0 {
             self.stack.SetVisibleChildName("list")
             return
@@ -965,21 +963,8 @@ fn newLogsWindow(host sinty.AppHost) LogsWindow {
     const content = sit.NewBox(.Horizontal, 0)
     const main = sit.NewBox(.Vertical, 0)
     main.SetHexpand(true)
-    const header = sit.NewBox(.Vertical, 2)
-    header.SetMarginStart(24)
-    header.SetMarginEnd(24)
-    header.SetMarginBottom(8)
-    header.SetMarginTop(16)
-    sinty.ApplyViewEdge(header)
-    const title = sit.NewLabel("")
-    title.SetXalign(0.0)
-    title.AddCssClass("title-2")
-    const subtitle = sit.NewLabel("")
-    subtitle.SetXalign(0.0)
-    subtitle.AddCssClass("dim-label")
-    header.Append(title)
-    header.Append(subtitle)
-    main.Append(header)
+    const heading = sinty.NewViewHeading(shell, 24)
+    main.Append(heading.Root)
 
     const store = sit.NewListStore()
     const selection = sit.NewSingleSelection(store)
@@ -1021,8 +1006,7 @@ fn newLogsWindow(host sinty.AppHost) LogsWindow {
         stack = stack
         empty = empty
         search = search
-        title = title
-        subtitle = subtitle
+        heading = heading
         levelBubble = level
         bootBubble = boot
         followBubble = follow
