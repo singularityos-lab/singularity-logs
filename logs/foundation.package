@@ -15,5 +15,6 @@ dependency sinty.json 0.1.4 path ../../libsinty-own/repo/json
 dependency sinty.collections ^0.1.1 registry foundation
 dependency sit 1.0.0 path ../../libsinty-own/sit/foundation/sit
 dependency sit.gio 1.0.0 path ../../libsinty-own/sit/foundation/gio
+dependency reals ^0.1.5 registry foundation
 dependency texts ^0.1.15 registry foundation
 dependency users ^0.1.0 registry foundation

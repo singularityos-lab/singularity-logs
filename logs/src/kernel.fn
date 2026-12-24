@@ -1,5 +1,6 @@
 package logs
 
+import reals
 import sinty
 import sinty.collections as col
 import sit.gio as gio
@@ -52,8 +53,7 @@ fn kernelEntry(line String, started i64) Entry {
         const stamp = texts.Cut(rest, "]")
         if stamp.Found {
             const seconds = sinty.ParseDouble(gio.StrStrip(textFrom(stamp.Before, 1)))
-            const elapsed = i64.From(seconds * 1000000.0) else { 0 }
-            entry.Time = started + elapsed
+            entry.Time = started + reals.Whole(seconds * 1000000.0)
             rest = gio.StrStrip(stamp.After)
         }
     }

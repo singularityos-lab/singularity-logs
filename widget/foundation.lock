@@ -38,6 +38,7 @@ edge gvdb texts
 edge keyfile reals
 edge keyfile texts
 edge linux texts
+edge logs reals
 edge logs sinty
 edge logs sinty.collections
 edge logs sinty.i18n

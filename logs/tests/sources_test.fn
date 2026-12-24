@@ -57,6 +57,8 @@ test "lines of the kernel log" {
     const first = entryAt(list, 0)
     expect(first.Priority == 3 && first.Message == "nvme: failed" && first.Time > 0)
     expect(entryAt(list, 1).Time - first.Time == 10750000)
+    const uneven = ParseKernelLog("<6>[    0.000000] start\n<6>[    1.000007] usb 1-1: ok\n")
+    expect(entryAt(uneven, 1).Time - entryAt(uneven, 0).Time == 1000007)
 }
 
 test "fields of a journal entry" {
