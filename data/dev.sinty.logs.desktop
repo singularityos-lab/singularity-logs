@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Logs
+Name[es]=Registros
+Name[it]=Log
 Comment=System and app logs
+Comment[es]=Registros del sistema y de las aplicaciones
+Comment[it]=Log del sistema e delle app
 Exec=singularity-logs
 Icon=dev.sinty.logs
 Terminal=false
@@ -8,9 +12,13 @@ Type=Application
 Categories=System;Monitor;
 X-Sinty-FormFactors=desktop;tablet;phone
 Keywords=log;journal;kernel;dmesg;error;debug;syslog;
+Keywords[es]=registro;log;journal;kernel;dmesg;error;depuración;syslog;
+Keywords[it]=log;registro;journal;kernel;dmesg;errore;debug;syslog;
 StartupWMClass=dev.sinty.logs
 Actions=problems;
 
 [Desktop Action problems]
 Name=Show Problems
+Name[es]=Mostrar problemas
+Name[it]=Mostra problemi
 Exec=singularity-logs --problems

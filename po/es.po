@@ -1,0 +1,306 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-logs\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d error"
+msgid_plural "%d errors"
+msgstr[0] "%d error"
+msgstr[1] "%d errores"
+
+msgid "All Messages"
+msgstr "Todos los mensajes"
+
+msgid "Can't Read This Log"
+msgstr "No se puede leer este registro"
+
+msgid "Clear Search"
+msgstr "Borrar búsqueda"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Command"
+msgstr "Orden"
+
+msgid "Command Line"
+msgstr "Línea de órdenes"
+
+msgid "Computer"
+msgstr "Equipo"
+
+msgid "Confirm It Is You"
+msgstr "Confirma tu identidad"
+
+msgid "Copy Message"
+msgstr "Copiar mensaje"
+
+msgid "Crash dumps and the startup log may contain private data."
+msgstr "Los volcados de fallos y el registro de arranque pueden contener datos privados."
+
+msgid "Critical"
+msgstr "Crítico"
+
+msgid "Current Session"
+msgstr "Sesión actual"
+
+msgid "Debug"
+msgstr "Depuración"
+
+msgid "Earlier Session"
+msgstr "Sesión anterior"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Error"
+msgstr "Error"
+
+msgid "Error Number"
+msgstr "Número de error"
+
+msgid "Errors Only"
+msgstr "Solo errores"
+
+msgid "Every message the system and your apps logged"
+msgstr "Todos los mensajes que registraron el sistema y tus aplicaciones"
+
+msgid "Everything"
+msgstr "Todo"
+
+msgid "Export"
+msgstr "Exportar"
+
+msgid "Export Log"
+msgstr "Exportar registro"
+
+msgid "Export…"
+msgstr "Exportar…"
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "Find"
+msgstr "Buscar"
+
+msgid "Follow New Messages"
+msgstr "Seguir mensajes nuevos"
+
+msgid "Function"
+msgstr "Función"
+
+msgid "Include information and debug messages"
+msgstr "Incluir mensajes de información y depuración"
+
+msgid "Info"
+msgstr "Información"
+
+msgid "Kernel"
+msgstr "Kernel"
+
+#, c-format
+msgid "Latest %d"
+msgstr "Últimos %d"
+
+msgid "Line"
+msgstr "Línea"
+
+msgid "Log Files"
+msgstr "Archivos de registro"
+
+msgid "Logs"
+msgstr "Registros"
+
+#, c-format
+msgid "Logs of %s"
+msgstr "Registros de %s"
+
+msgid "No Messages"
+msgstr "Sin mensajes"
+
+msgid "No Problems"
+msgstr "Sin problemas"
+
+msgid "No System Crashes"
+msgstr "Sin fallos del sistema"
+
+msgid "No crash logs."
+msgstr "No hay registros de fallos."
+
+msgid "No errors since the computer started"
+msgstr "Sin errores desde que se encendió el equipo"
+
+msgid "Nothing at this level was logged."
+msgstr "No se registró nada en este nivel."
+
+msgid "Nothing matches your search."
+msgstr "Nada coincide con la búsqueda."
+
+msgid "Notice"
+msgstr "Aviso"
+
+msgid "Notices and Above"
+msgstr "Avisos y superiores"
+
+msgid "Problems"
+msgstr "Problemas"
+
+msgid "Process"
+msgstr "Proceso"
+
+msgid "Program"
+msgstr "Programa"
+
+msgid "Program messages"
+msgstr "Mensajes de los programas"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Read this log again"
+msgstr "Leer de nuevo este registro"
+
+msgid "Reading Logs"
+msgstr "Leyendo registros"
+
+msgid "Reading it needs an administrator password."
+msgstr "Leerlo requiere una contraseña de administrador."
+
+msgid "Reading the kernel log needs the system log service"
+msgstr "Leer el registro del kernel requiere el servicio de registro del sistema"
+
+msgid "Reading the kernel log was not authorized"
+msgstr "No se autorizó la lectura del registro del kernel"
+
+msgid "Recent Errors"
+msgstr "Errores recientes"
+
+msgid "Reload"
+msgstr "Recargar"
+
+msgid "SERVICE"
+msgstr "SERVICIO"
+
+msgid "Search Logs"
+msgstr "Buscar en los registros"
+
+msgid "Service"
+msgstr "Servicio"
+
+#, c-format
+msgid "Service %s"
+msgstr "Servicio %s"
+
+msgid "Services"
+msgstr "Servicios"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Show"
+msgstr "Mostrar"
+
+msgid "Show All Levels"
+msgstr "Mostrar todos los niveles"
+
+msgid "Show Kernel Log"
+msgstr "Mostrar registro del kernel"
+
+msgid "Show Problems"
+msgstr "Mostrar problemas"
+
+msgid "Show Problems in Logs"
+msgstr "Mostrar los problemas en Registros"
+
+msgid "Show Sidebar"
+msgstr "Mostrar barra lateral"
+
+msgid "Show the messages of a service"
+msgstr "Mostrar los mensajes de un servicio"
+
+msgid "Show the problems of the current session"
+msgstr "Mostrar los problemas de la sesión actual"
+
+msgid "Source File"
+msgstr "Archivo de origen"
+
+msgid "Start of the Computer"
+msgstr "Arranque del equipo"
+
+#, c-format
+msgid "Started %s"
+msgstr "Iniciada %s"
+
+msgid "Startup and Updates"
+msgstr "Arranque y actualizaciones"
+
+msgid "Stop Following"
+msgstr "Dejar de seguir"
+
+msgid "System"
+msgstr "Sistema"
+
+msgid "System Crashes"
+msgstr "Fallos del sistema"
+
+msgid "The Kernel Log Is Protected"
+msgstr "El registro del kernel está protegido"
+
+msgid "The password was not confirmed."
+msgstr "La contraseña no se confirmó."
+
+msgid "The system journal is not available"
+msgstr "El registro del sistema no está disponible"
+
+msgid "The system stopped unexpectedly. Kernel log saved before the restart:"
+msgstr "El sistema se detuvo de forma inesperada. Registro del kernel guardado antes del reinicio:"
+
+msgid "This log is empty."
+msgstr "Este registro está vacío."
+
+msgid "This system does not let apps read the kernel log."
+msgstr "Este sistema no deja que las aplicaciones lean el registro del kernel."
+
+msgid "Transport"
+msgstr "Transporte"
+
+msgid "Try Again"
+msgstr "Reintentar"
+
+msgid "Unknown Source"
+msgstr "Origen desconocido"
+
+msgid "Unlock"
+msgstr "Desbloquear"
+
+msgid "User ID"
+msgstr "ID de usuario"
+
+msgid "User Service"
+msgstr "Servicio de usuario"
+
+msgid "View"
+msgstr "Ver"
+
+msgid "Warning"
+msgstr "Advertencia"
+
+msgid "Warnings and Errors"
+msgstr "Advertencias y errores"
+
+msgid "Your Apps"
+msgstr "Tus aplicaciones"
+
+msgid "log"
+msgstr "registro"
+
+msgid "logs"
+msgstr "registros"
